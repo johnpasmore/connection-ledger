@@ -82,7 +82,10 @@ CREATE TABLE IF NOT EXISTS sms_notes (
   attempts    INTEGER DEFAULT 0,
   detail      TEXT,                -- last send error, if any
   created_at  TEXT NOT NULL,
-  sent_at     TEXT
+  sent_at     TEXT,
+  repeat_rule  TEXT,               -- repeating reminders: JSON {days,times} or {every_minutes}
+  repeat_until TEXT                -- optional ISO UTC end of the series
 );
+-- (repeat_rule / repeat_until are added with ALTER TABLE on existing databases.)
 CREATE INDEX IF NOT EXISTS idx_sms_due  ON sms_notes(status, remind_at);
 CREATE INDEX IF NOT EXISTS idx_sms_user ON sms_notes(user_email, created_at DESC);

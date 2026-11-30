@@ -3474,9 +3474,11 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
       var isRem=r.kind==='reminder';
       var main=isRem?(r.remind_text||r.body):r.body;
       var meta='#'+r.id+' · texted '+when(r.created_at);
-      if(isRem)meta+=' · '+(r.status==='sent'?'sent '+when(r.sent_at):'for '+when(r.remind_at));
+      var rep=isRem&&r.repeat_text&&r.status==='pending';
+      if(rep)meta+=' · next '+when(r.remind_at)+(r.sent_at?' · last sent '+when(r.sent_at):'')+' · repeats '+r.repeat_text;
+      else if(isRem)meta+=' · '+(r.status==='sent'?'sent '+when(r.sent_at):'for '+when(r.remind_at));
       if(r.detail&&r.status!=='sent')meta+=' · '+r.detail;
-      var pill=isRem?'<span class="nt-pill '+esc(r.status)+'">'+esc(r.status)+'</span>':'';
+      var pill=isRem?'<span class="nt-pill '+esc(r.status)+'">'+esc(rep?'repeating':r.status)+'</span>':'';
       var acts=(isRem&&r.status==='pending'?'<button class="btn sm" data-act="cancel" data-id="'+r.id+'">Cancel</button>':'')+
         '<button class="btn sm ghost" data-act="delete" data-id="'+r.id+'" title="Delete">✕</button>';
       return '<div class="nt-row"><div class="nt-ico">'+(isRem?'⏰':'📝')+'</div><div class="nt-main"><div class="nt-body">'+esc(main)+pill+'</div>'+

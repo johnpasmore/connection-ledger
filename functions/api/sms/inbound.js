@@ -12,7 +12,7 @@
 import {
   ensureSmsSchema, normalizePhone, validTwilioRequest, classify, parseWhen, reminderText,
   interpretWithModel, formatLocal, twiml, helpText, BRAND, DEFAULT_TZ, twilioConfig, loadRoutes,
-  splitCode, forwardToApp,
+  splitCode, forwardToApp, parseRepeat, normalizeRepeat, firstOccurrence, describeRepeat, zonedParts, zonedToUtc,
 } from "./_lib.js";
 
 export async function onRequestPost(context) {
@@ -73,8 +73,33 @@ export async function handle(env, user, phone, body, now, code = "") {
     // The model reads free-form times best; the rule parser is the safety net.
     let text = reminderText(body);
     let at = parseWhen(body, now, tz);
+    const rules = parseRepeat(body, now, tz);
+    let rawRepeat = rules ? rules.repeat : null, until = rules ? rules.untilDate : null;
     const m = await interpretWithModel(env, body, now, tz);
-    if (m) { text = m.text || text; if (m.at) at = m.at; }
+    if (m) {
+      // The model reads intent better than the rules ("every board member" isn't
+      // a repeat), so when it answers, its repeat decision wins.
+      text = m.text || text;
+      if (m.at) at = m.at;
+      rawRepeat = m.repeat || null;
+      if (m.until) until = m.until;
+    }
+
+    // Repeating: "every 12 hours starting 8:30am tomorrow", "every weekday at 9am".
+    const repeat = rawRepeat ? normalizeRepeat(rawRepeat, at || now, tz) : null;
+    if (repeat) {
+      const first = firstOccurrence(repeat, at, now, tz);
+      if (rules && rules.untilDays && !(m && m.until)) {
+        // "for 2 days" = whole days: through the end of the 2nd day, counting the first.
+        const p = zonedParts(first, tz);
+        const last = new Date(Date.UTC(p.y, p.m - 1, p.d + rules.untilDays - 1));
+        until = zonedToUtc(last.getUTCFullYear(), last.getUTCMonth() + 1, last.getUTCDate(), 23, 59, tz);
+      }
+      if (until && until <= first) until = null;
+      const id = await insert(env, { user, phone, body, kind: "reminder", text, at: first, now, repeat, until });
+      return BRAND + "Got it, I'll text you " + describeRepeat(repeat, until, tz) + " starting " + formatLocal(first, tz) +
+        ": " + text + " (#" + id + "). Reply \"" + (code ? code + " " : "") + "cancel " + id + "\" to stop it, STOP to opt out.";
+    }
 
     if (!at || at <= now) {
       const id = await insert(env, { user, phone, body, kind: "note", now });
@@ -90,20 +115,28 @@ export async function handle(env, user, phone, body, now, code = "") {
   return BRAND + "Saved note #" + id + ". Reply STOP to opt out.";
 }
 
-async function insert(env, { user, phone, body, kind, text, at, now }) {
+async function insert(env, { user, phone, body, kind, text, at, now, repeat, until }) {
   const r = await env.DB
     .prepare(
-      "INSERT INTO sms_notes (user_email, phone, body, kind, remind_text, remind_at, status, created_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+      "INSERT INTO sms_notes (user_email, phone, body, kind, remind_text, remind_at, status, created_at, repeat_rule, repeat_until) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
-    .bind(user, phone, body, kind, text || null, at ? at.toISOString() : null, kind === "reminder" ? "pending" : "saved", now.toISOString())
+    .bind(user, phone, body, kind, text || null, at ? at.toISOString() : null, kind === "reminder" ? "pending" : "saved", now.toISOString(),
+      repeat ? JSON.stringify(repeat) : null, until ? until.toISOString() : null)
     .run();
   return r.meta && r.meta.last_row_id;
 }
 
+// " (repeats every day at 8:30 AM and 8:30 PM)" for a repeating reminder, else "".
+function repeatNote(r, tz) {
+  let rule = null;
+  try { rule = r.repeat_rule ? JSON.parse(r.repeat_rule) : null; } catch (e) {}
+  return rule ? " (repeats " + describeRepeat(rule, r.repeat_until, tz) + ")" : "";
+}
+
 async function listReply(env, user, tz) {
   const pending = await env.DB
-    .prepare("SELECT id, remind_text, remind_at FROM sms_notes WHERE user_email = ? AND kind = 'reminder' AND status = 'pending' ORDER BY remind_at LIMIT 5")
+    .prepare("SELECT id, remind_text, remind_at, repeat_rule, repeat_until FROM sms_notes WHERE user_email = ? AND kind = 'reminder' AND status = 'pending' ORDER BY remind_at LIMIT 5")
     .bind(user)
     .all();
   const notes = await env.DB
@@ -112,7 +145,7 @@ async function listReply(env, user, tz) {
     .all();
   const pr = pending.results || [], nr = notes.results || [];
   let out = pr.length
-    ? "Your reminders: " + pr.map((r) => "#" + r.id + " " + formatLocal(new Date(r.remind_at), tz) + " - " + r.remind_text).join("; ") + "."
+    ? "Your reminders: " + pr.map((r) => "#" + r.id + " " + formatLocal(new Date(r.remind_at), tz) + " - " + r.remind_text + repeatNote(r, tz)).join("; ") + "."
     : "No pending reminders.";
   if (nr.length) {
     out += " Latest notes: " + nr.map((n) => "#" + n.id + " " + (n.body.length > 60 ? n.body.slice(0, 57) + "…" : n.body)).join("; ");

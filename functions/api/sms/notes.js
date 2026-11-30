@@ -3,7 +3,7 @@
 // POST {action:'cancel', id} → cancel a pending reminder
 // POST {action:'delete', id} → delete a note or reminder
 
-import { ensureSmsSchema, twilioConfig } from "./_lib.js";
+import { ensureSmsSchema, twilioConfig, describeRepeat, DEFAULT_TZ } from "./_lib.js";
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -19,13 +19,19 @@ export async function onRequest(context) {
       const marks = owners.map(() => "?").join(",");
       const rows = await env.DB
         .prepare(
-          "SELECT id, body, kind, remind_text, remind_at, status, detail, created_at, sent_at FROM sms_notes " +
+          "SELECT id, body, kind, remind_text, remind_at, status, detail, created_at, sent_at, repeat_rule, repeat_until FROM sms_notes " +
             "WHERE user_email IN (" + marks + ") ORDER BY created_at DESC LIMIT 200"
         )
         .bind(...owners)
         .all();
       return json({
-        notes: rows.results || [],
+        notes: (rows.results || []).map((r) => {
+          // Repeating reminders: a readable schedule for the Notes tab.
+          let rule = null;
+          try { rule = r.repeat_rule ? JSON.parse(r.repeat_rule) : null; } catch (e) {}
+          const { repeat_rule, repeat_until, ...rest } = r;
+          return { ...rest, repeat_text: rule ? describeRepeat(rule, repeat_until, env.SMS_TZ || DEFAULT_TZ) : null };
+        }),
         configured: await configured(env, owners),
       });
     }
