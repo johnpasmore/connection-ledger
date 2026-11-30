@@ -486,3 +486,89 @@ test("interpretWithModel passes the model's repeat and until through", async () 
     globalThis.fetch = realFetch;
   }
 });
+
+test("per-person numbers: existing rows renumbered once, then stable", async () => {
+  const env = { DB: fakeD1() };
+  // A database from before numbering existed, with gaps and two people mixed in.
+  env.DB.raw.exec(
+    "CREATE TABLE sms_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, user_email TEXT NOT NULL, phone TEXT NOT NULL, " +
+    "body TEXT NOT NULL, kind TEXT NOT NULL, remind_text TEXT, remind_at TEXT, status TEXT NOT NULL, attempts INTEGER DEFAULT 0, " +
+    "detail TEXT, created_at TEXT NOT NULL, sent_at TEXT)"
+  );
+  const ins = env.DB.raw.prepare("INSERT INTO sms_notes (id, user_email, phone, body, kind, status, created_at) VALUES (?,?,?,?,?,?,?)");
+  ins.run(6, "john@latimer.ai", "+1", "Thelmo at pastis", "note", "saved", "2026-11-14T19:20:00Z");
+  ins.run(7, "barika@latimer.ai", "+2", "B first", "note", "saved", "2026-11-15T10:00:00Z");
+  ins.run(8, "john@latimer.ai", "+1", "Schedule HeyGen call", "note", "saved", "2026-11-17T15:55:00Z");
+  ins.run(34, "john@latimer.ai", "+1", "Pay coned", "note", "saved", "2026-11-25T15:57:00Z");
+
+  const { ensureSmsSchema } = await import("../functions/api/sms/_lib.js");
+  await ensureSmsSchema(env);
+  const nums = env.DB.raw.prepare("SELECT id, num FROM sms_notes ORDER BY id").all().map((r) => [r.id, r.num]);
+  assert.deepEqual(nums, [[6, 1], [7, 1], [8, 2], [34, 3]], "per person, oldest first");
+
+  const u = "john@latimer.ai", ph = "+1";
+  assert.equal(await handle(env, u, ph, "Call Marc", NOW), "Latimer: Saved note #4. Reply STOP to opt out.");
+  assert.equal(await handle(env, "barika@latimer.ai", "+2", "B second", NOW), "Latimer: Saved note #2. Reply STOP to opt out.");
+
+  // Clearing an item leaves the others' numbers alone; new ones keep counting up.
+  env.DB.raw.prepare("DELETE FROM sms_notes WHERE id = 8").run();
+  await ensureSmsSchema(env);
+  assert.match(await handle(env, u, ph, "remind me tomorrow at 9am to call Marc", NOW), /\(#5\)\. Reply "cancel 5"/);
+  const list = await handle(env, u, ph, "list", NOW);
+  assert.match(list, /Your reminders: #5 Thu, Nov 12, 9:00 AM - call Marc\./);
+  for (const n of ["#4 Call Marc", "#3 Pay coned", "#1 Thelmo at pastis"]) assert.ok(list.includes(n), n);
+  assert.ok(!list.includes("#2 "), "the cleared #2 stays gone; nothing renumbered");
+
+  // "cancel 5" means John's #5, not row id 5 and not someone else's #5.
+  assert.equal(await handle(env, "barika@latimer.ai", "+2", "cancel 5", NOW), "Latimer: No pending reminder #5.");
+  assert.equal(await handle(env, u, ph, "cancel 5", NOW), "Latimer: Cancelled reminder #5.");
+});
+
+test("interpretWithModel: Latimer API (Claude Haiku 4.5) first, Claude API as backup", async () => {
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  let latimerReply = null, latimerStatus = 200;
+  const anthropicReply = { stop_reason: "end_turn", content: [{ type: "text", text: '{"text":"call Marc","local":"2026-11-12T14:00","repeat":null,"until":null}' }] };
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+    if (url.includes("latimer.ai")) return new Response(JSON.stringify(latimerReply), { status: latimerStatus });
+    return new Response(JSON.stringify(anthropicReply), { status: 200 });
+  };
+  try {
+    const both = { LATIMER_API_KEY: "lat", ANTHROPIC_API_KEY: "ant" };
+
+    // Latimer answers (its reply text in `response`, wrapped in a code fence) → used, no Claude call.
+    latimerReply = { response: '```json\n{"text":"take my meds","local":"2026-11-12T08:30","repeat":{"days":[0,1,2,3,4,5,6],"times":["08:30","20:30"]},"until":null}\n```' };
+    let m = await interpretWithModel(both, "remind me every 12 hours from 8:30 tomorrow to take my meds", NOW, TZ);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://api.latimer.ai/v2/api/completion");
+    assert.equal(calls[0].headers.Authorization, "Bearer lat");
+    assert.equal(calls[0].headers["Latimer-Version"], "2026-01-02");
+    assert.equal(calls[0].body.model, "claude-haiku-4-5-20251001");
+    assert.match(calls[0].body.additionalInstructions, /Reply with ONLY a JSON object/);
+    assert.equal(calls[0].body.message, "remind me every 12 hours from 8:30 tomorrow to take my meds");
+    assert.equal(m.text, "take my meds");
+    assert.deepEqual(m.repeat, { days: [0, 1, 2, 3, 4, 5, 6], times: ["08:30", "20:30"] });
+
+    // Latimer fails → falls back to the Claude API.
+    calls.length = 0; latimerStatus = 500;
+    m = await interpretWithModel(both, "remind me tomorrow afternoon to call Marc", NOW, TZ);
+    assert.deepEqual(calls.map((c) => new URL(c.url).host), ["api.latimer.ai", "api.anthropic.com"]);
+    assert.equal(m.at.toISOString(), "2026-11-12T19:00:00.000Z");
+
+    // SMS_ENGINE forces one engine; Latimer-only with no answer → null (rules take over).
+    calls.length = 0;
+    assert.equal(await interpretWithModel({ ...both, SMS_ENGINE: "latimer" }, "remind me friday", NOW, TZ), null);
+    assert.deepEqual(calls.map((c) => new URL(c.url).host), ["api.latimer.ai"]);
+    calls.length = 0; latimerStatus = 200;
+    await interpretWithModel({ ...both, SMS_ENGINE: "anthropic" }, "remind me friday", NOW, TZ);
+    assert.deepEqual(calls.map((c) => new URL(c.url).host), ["api.anthropic.com"]);
+
+    // A different Latimer model can be picked with SMS_LATIMER_MODEL.
+    calls.length = 0;
+    await interpretWithModel({ LATIMER_API_KEY: "lat", SMS_LATIMER_MODEL: "claude-sonnet-4-6" }, "remind me friday", NOW, TZ);
+    assert.equal(calls[0].body.model, "claude-sonnet-4-6");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

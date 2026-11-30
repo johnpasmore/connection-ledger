@@ -19,7 +19,7 @@ export async function onRequest(context) {
       const marks = owners.map(() => "?").join(",");
       const rows = await env.DB
         .prepare(
-          "SELECT id, body, kind, remind_text, remind_at, status, detail, created_at, sent_at, repeat_rule, repeat_until FROM sms_notes " +
+          "SELECT id, num, body, kind, remind_text, remind_at, status, detail, created_at, sent_at, repeat_rule, repeat_until FROM sms_notes " +
             "WHERE user_email IN (" + marks + ") ORDER BY created_at DESC LIMIT 200"
         )
         .bind(...owners)

@@ -3473,7 +3473,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
     host.innerHTML=list.map(function(r){
       var isRem=r.kind==='reminder';
       var main=isRem?(r.remind_text||r.body):r.body;
-      var meta='#'+r.id+' · texted '+when(r.created_at);
+      var meta='#'+(r.num||r.id)+' · texted '+when(r.created_at);
       var rep=isRem&&r.repeat_text&&r.status==='pending';
       if(rep)meta+=' · next '+when(r.remind_at)+(r.sent_at?' · last sent '+when(r.sent_at):'')+' · repeats '+r.repeat_text;
       else if(isRem)meta+=' · '+(r.status==='sent'?'sent '+when(r.sent_at):'for '+when(r.remind_at));
@@ -3499,7 +3499,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
     render();
   }
   async function act(action,id){
-    if(action==='delete'&&!confirm('Delete #'+id+'?'))return;
+    if(action==='delete'&&!confirm('Delete this item? This can’t be undone.'))return;
     try{
       var r=await fetch('/api/sms/notes',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:action,id:id})});
       if(!r.ok){var j=await r.json().catch(function(){return {};});throw new Error(j.error||('HTTP '+r.status));}
