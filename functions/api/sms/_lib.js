@@ -63,6 +63,16 @@ export async function ensureSmsSchema(env) {
   // and an optional end time. Plain reminders leave both NULL.
   try { await env.DB.prepare("ALTER TABLE sms_notes ADD COLUMN repeat_rule TEXT").run(); } catch (e) {}
   try { await env.DB.prepare("ALTER TABLE sms_notes ADD COLUMN repeat_until TEXT").run(); } catch (e) {}
+  // Per-person numbers (#1, #2, …) shown in texts and on the Notes tab; `id` stays
+  // the internal key. Rows from before this existed get numbered once, oldest
+  // first; after that numbers never change, so "cancel 5" can't hit the wrong item.
+  try { await env.DB.prepare("ALTER TABLE sms_notes ADD COLUMN num INTEGER").run(); } catch (e) {}
+  await env.DB.prepare(
+    "UPDATE sms_notes SET num = (SELECT COUNT(*) FROM sms_notes s2 WHERE s2.user_email = sms_notes.user_email " +
+      "AND (s2.created_at < sms_notes.created_at OR (s2.created_at = sms_notes.created_at AND s2.id <= sms_notes.id))) " +
+      "WHERE num IS NULL"
+  ).run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_sms_user_num ON sms_notes(user_email, num)").run();
   schemaReady.add(env.DB);
 }
 

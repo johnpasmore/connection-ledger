@@ -486,3 +486,40 @@ test("interpretWithModel passes the model's repeat and until through", async () 
     globalThis.fetch = realFetch;
   }
 });
+
+test("per-person numbers: existing rows renumbered once, then stable", async () => {
+  const env = { DB: fakeD1() };
+  // A database from before numbering existed, with gaps and two people mixed in.
+  env.DB.raw.exec(
+    "CREATE TABLE sms_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, user_email TEXT NOT NULL, phone TEXT NOT NULL, " +
+    "body TEXT NOT NULL, kind TEXT NOT NULL, remind_text TEXT, remind_at TEXT, status TEXT NOT NULL, attempts INTEGER DEFAULT 0, " +
+    "detail TEXT, created_at TEXT NOT NULL, sent_at TEXT)"
+  );
+  const ins = env.DB.raw.prepare("INSERT INTO sms_notes (id, user_email, phone, body, kind, status, created_at) VALUES (?,?,?,?,?,?,?)");
+  ins.run(6, "john@latimer.ai", "+1", "Thelmo at pastis", "note", "saved", "2026-11-14T19:20:00Z");
+  ins.run(7, "barika@latimer.ai", "+2", "B first", "note", "saved", "2026-11-15T10:00:00Z");
+  ins.run(8, "john@latimer.ai", "+1", "Schedule HeyGen call", "note", "saved", "2026-11-17T15:55:00Z");
+  ins.run(34, "john@latimer.ai", "+1", "Pay coned", "note", "saved", "2026-11-25T15:57:00Z");
+
+  const { ensureSmsSchema } = await import("../functions/api/sms/_lib.js");
+  await ensureSmsSchema(env);
+  const nums = env.DB.raw.prepare("SELECT id, num FROM sms_notes ORDER BY id").all().map((r) => [r.id, r.num]);
+  assert.deepEqual(nums, [[6, 1], [7, 1], [8, 2], [34, 3]], "per person, oldest first");
+
+  const u = "john@latimer.ai", ph = "+1";
+  assert.equal(await handle(env, u, ph, "Call Marc", NOW), "Latimer: Saved note #4. Reply STOP to opt out.");
+  assert.equal(await handle(env, "barika@latimer.ai", "+2", "B second", NOW), "Latimer: Saved note #2. Reply STOP to opt out.");
+
+  // Clearing an item leaves the others' numbers alone; new ones keep counting up.
+  env.DB.raw.prepare("DELETE FROM sms_notes WHERE id = 8").run();
+  await ensureSmsSchema(env);
+  assert.match(await handle(env, u, ph, "remind me tomorrow at 9am to call Marc", NOW), /\(#5\)\. Reply "cancel 5"/);
+  const list = await handle(env, u, ph, "list", NOW);
+  assert.match(list, /Your reminders: #5 Thu, Nov 12, 9:00 AM - call Marc\./);
+  for (const n of ["#4 Call Marc", "#3 Pay coned", "#1 Thelmo at pastis"]) assert.ok(list.includes(n), n);
+  assert.ok(!list.includes("#2 "), "the cleared #2 stays gone; nothing renumbered");
+
+  // "cancel 5" means John's #5, not row id 5 and not someone else's #5.
+  assert.equal(await handle(env, "barika@latimer.ai", "+2", "cancel 5", NOW), "Latimer: No pending reminder #5.");
+  assert.equal(await handle(env, u, ph, "cancel 5", NOW), "Latimer: Cancelled reminder #5.");
+});
