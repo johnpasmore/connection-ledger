@@ -10,6 +10,7 @@ import { createHmac } from "node:crypto";
 import {
   normalizePhone, splitCode, codeProblem, twilioConfig, twilioSignature, validTwilioRequest, zonedToUtc, zonedParts,
   classify, parseWhen, reminderText, sendDueReminders, interpretWithModel,
+  parseRepeat, normalizeRepeat, nextOccurrence, firstOccurrence, describeRepeat,
 } from "../functions/api/sms/_lib.js";
 import { handle, onRequestPost } from "../functions/api/sms/inbound.js";
 
@@ -296,7 +297,7 @@ test("sendDueReminders sends once, retries failures, gives up after 3", async ()
     return new Response(JSON.stringify({ sid: "SM1" }), { status: 201 });
   };
   try {
-    assert.deepEqual(await sendDueReminders(env, NOW), [{ id: 1, sent: true }]);
+    assert.deepEqual(await sendDueReminders(env, NOW), [{ id: 1, sent: true, next: null }]);
     assert.deepEqual(sent, [{ To: "+15551234567", Body: "Latimer: Reminder: call Scott", From: "+18005550000" }]);
     assert.deepEqual(await sendDueReminders(env, NOW), [], "already sent → not resent");
 
@@ -346,6 +347,141 @@ test("interpretWithModel: Haiku 5.5 request shape, ET conversion, and fallbacks"
     assert.equal(await interpretWithModel(env, "x", NOW, TZ), null);
     reply = { stop_reason: "end_turn", content: [{ type: "text", text: '{"text":"old","local":"2026-11-01T09:00"}' }] };
     assert.equal((await interpretWithModel(env, "remind me to old", NOW, TZ)).at, null);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+// ---- repeating reminders -------------------------------------------------------------
+// NOW is Wed 11 Nov 2026, 10:00 AM ET.
+
+test("parseRepeat reads common repeat phrases", () => {
+  const r = (t) => parseRepeat(t, NOW, TZ);
+  assert.deepEqual(r("remind me every 12 hours starting at 8:30am tomorrow to take my meds").repeat, { every_minutes: 720 });
+  assert.deepEqual(r("remind me every weekday at 9am to check the pipeline").repeat, { days: [1, 2, 3, 4, 5], times: ["09:00"] });
+  assert.deepEqual(r("remind me every Monday at 2pm to send the report").repeat, { days: [1], times: ["14:00"] });
+  assert.deepEqual(r("remind me every monday and thursday at 2pm to stand up").repeat, { days: [1, 4], times: ["14:00"] });
+  assert.deepEqual(r("remind me daily at 10pm for 2 weeks to stretch"), { repeat: { days: [0, 1, 2, 3, 4, 5, 6], times: ["22:00"] }, untilDays: 14, untilDate: null });
+  assert.deepEqual(r("remind me every 30 min to stand up").repeat, { every_minutes: 30 });
+  assert.deepEqual(r("remind me every other day to water the plants").repeat, { every_minutes: 2880 });
+  assert.deepEqual(r("remind me every night to lock up").repeat, { days: [0, 1, 2, 3, 4, 5, 6], times: ["20:00"] });
+  assert.equal(r("remind me every day until 12/1 to log hours").untilDate.toISOString(), "2026-12-02T04:59:00.000Z");
+  // Not repeats:
+  assert.equal(r("remind me monday to email every board member"), null);
+  assert.equal(r("remind me tomorrow to call everyone"), null);
+  assert.equal(r("remind me friday at 3pm to call Scott"), null);
+});
+
+test("normalizeRepeat turns day-dividing intervals into wall-clock times and rejects junk", () => {
+  const anchor = zonedToUtc(2026, 11, 12, 8, 30, TZ);
+  assert.deepEqual(normalizeRepeat({ every_minutes: 720 }, anchor, TZ), { days: [0, 1, 2, 3, 4, 5, 6], times: ["08:30", "20:30"] });
+  assert.deepEqual(normalizeRepeat({ every_minutes: 480 }, anchor, TZ).times, ["00:30", "08:30", "16:30"]);
+  assert.deepEqual(normalizeRepeat({ every_minutes: 100 }, anchor, TZ), { every_minutes: 100 }, "doesn't divide a day");
+  assert.equal(normalizeRepeat({ every_minutes: 90 }, anchor, TZ).times.length, 16, "divides a day → 16 fixed times");
+  assert.deepEqual(normalizeRepeat({ days: [5, 1, 1], times: ["14:00", "9:00", "09:00"] }, anchor, TZ), { days: [1, 5], times: ["09:00", "14:00"] });
+  assert.equal(normalizeRepeat({ every_minutes: 5 }, anchor, TZ), null, "too frequent");
+  assert.equal(normalizeRepeat({ days: [], times: ["09:00"] }, anchor, TZ), null);
+  assert.equal(normalizeRepeat({ days: [1], times: ["25:00"] }, anchor, TZ), null);
+  assert.equal(normalizeRepeat("every day", anchor, TZ), null);
+});
+
+test("nextOccurrence keeps local times across DST and handles weekdays", () => {
+  const daily830 = { days: [0, 1, 2, 3, 4, 5, 6], times: ["08:30", "20:30"] };
+  // DST starts Sun 14 Mar 2027: 8:30 AM stays 8:30 AM local (13:30Z → 12:30Z).
+  const sat = zonedToUtc(2027, 3, 13, 8, 30, TZ);
+  assert.deepEqual(et(nextOccurrence(daily830, sat, TZ)), [2027, 3, 13, 20, 30]);
+  const n2 = nextOccurrence(daily830, nextOccurrence(daily830, sat, TZ), TZ);
+  assert.deepEqual(et(n2), [2027, 3, 14, 8, 30]);
+  assert.equal(n2.toISOString(), "2027-03-14T12:30:00.000Z");
+  // Weekdays from Friday 9:00 → Monday 9:00.
+  const fri = zonedToUtc(2026, 11, 13, 9, 0, TZ);
+  assert.deepEqual(et(nextOccurrence({ days: [1, 2, 3, 4, 5], times: ["09:00"] }, fri, TZ)), [2026, 11, 16, 9, 0]);
+  // Whole-day intervals keep the local time too.
+  assert.deepEqual(et(nextOccurrence({ every_minutes: 2880 }, sat, TZ)), [2027, 3, 15, 8, 30]);
+  assert.equal(nextOccurrence({ every_minutes: 90 }, NOW, TZ).toISOString(), "2026-11-11T16:30:00.000Z");
+});
+
+test("describeRepeat reads naturally", () => {
+  assert.equal(describeRepeat({ days: [0, 1, 2, 3, 4, 5, 6], times: ["08:30", "20:30"] }, null, TZ), "every day at 8:30 AM and 8:30 PM");
+  assert.equal(describeRepeat({ days: [1, 2, 3, 4, 5], times: ["09:00"] }, null, TZ), "every weekday at 9:00 AM");
+  assert.equal(describeRepeat({ days: [1, 4], times: ["14:00"] }, null, TZ), "every Monday and Thursday at 2:00 PM");
+  assert.equal(describeRepeat({ every_minutes: 30 }, null, TZ), "every 30 minutes");
+  assert.equal(describeRepeat({ every_minutes: 2880 }, "2026-11-25T04:59:00.000Z", TZ), "every 2 days until Tue, Nov 24");
+});
+
+test("handle(): the meds example end to end, then list, sends and cancel", async () => {
+  const env = { DB: fakeD1(), TWILIO_ACCOUNT_SID: "AC1", TWILIO_AUTH_TOKEN: "tok", TWILIO_FROM_NUMBER: "+18005550000" };
+  const { ensureSmsSchema } = await import("../functions/api/sms/_lib.js");
+  await ensureSmsSchema(env);
+  const u = "john@latimer.ai", ph = "+15551234567";
+
+  const reply = await handle(env, u, ph, "Can you remind me every 12 hours starting at 8:30am tomorrow to take my meds?", NOW);
+  assert.equal(reply, 'Latimer: Got it, I\'ll text you every day at 8:30 AM and 8:30 PM starting Thu, Nov 12, 8:30 AM: take my meds (#1). Reply "cancel 1" to stop it, STOP to opt out.');
+  const row = env.DB.raw.prepare("SELECT remind_at, repeat_rule, status FROM sms_notes WHERE id = 1").get();
+  assert.equal(row.remind_at, "2026-11-12T13:30:00.000Z");
+  assert.deepEqual(JSON.parse(row.repeat_rule), { days: [0, 1, 2, 3, 4, 5, 6], times: ["08:30", "20:30"] });
+
+  assert.match(await handle(env, u, ph, "list", NOW), /#1 Thu, Nov 12, 8:30 AM - take my meds \(repeats every day at 8:30 AM and 8:30 PM\)/);
+
+  // Each send moves the same row on to the next time.
+  const realFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, init) => { sent.push(Object.fromEntries(new URLSearchParams(init.body)).Body); return new Response("{}", { status: 201 }); };
+  try {
+    const t1 = new Date("2026-11-12T13:30:30Z");
+    assert.deepEqual(await sendDueReminders(env, t1), [{ id: 1, sent: true, next: "2026-11-13T01:30:00.000Z" }]);
+    const t2 = new Date("2026-11-13T01:31:00Z");
+    assert.deepEqual(await sendDueReminders(env, t2), [{ id: 1, sent: true, next: "2026-11-13T13:30:00.000Z" }]);
+    assert.deepEqual(sent, ["Latimer: Reminder: take my meds", "Latimer: Reminder: take my meds"]);
+    // Missed runs don't send a backlog: three days later it sends once and moves on.
+    const late = new Date("2026-11-16T15:00:00Z");
+    assert.deepEqual(await sendDueReminders(env, late), [{ id: 1, sent: true, next: "2026-11-17T01:30:00.000Z" }]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  assert.equal(await handle(env, u, ph, "cancel 1", NOW), "Latimer: Cancelled reminder #1.");
+  assert.equal(env.DB.raw.prepare("SELECT status FROM sms_notes WHERE id = 1").get().status, "cancelled");
+});
+
+test("repeating reminders stop at their end date, and failures skip ahead instead of ending", async () => {
+  const env = { DB: fakeD1(), TWILIO_ACCOUNT_SID: "AC1", TWILIO_AUTH_TOKEN: "tok", TWILIO_FROM_NUMBER: "+18005550000" };
+  const { ensureSmsSchema } = await import("../functions/api/sms/_lib.js");
+  await ensureSmsSchema(env);
+  const u = "john@latimer.ai", ph = "+15551234567";
+
+  assert.match(await handle(env, u, ph, "remind me daily at 10pm for 2 days to stretch", NOW),
+    /every day at 10:00 PM until Thu, Nov 12 starting Wed, Nov 11, 10:00 PM: stretch \(#1\)/);
+  const realFetch = globalThis.fetch;
+  let fail = false;
+  globalThis.fetch = async () => fail ? new Response('{"message":"nope"}', { status: 400 }) : new Response("{}", { status: 201 });
+  try {
+    await sendDueReminders(env, new Date("2026-11-12T03:00:30Z")); // Wed 10 PM → next Thu 10 PM
+    await sendDueReminders(env, new Date("2026-11-13T03:00:30Z")); // Thu 10 PM → next Fri 10 PM is past the end
+    assert.equal(env.DB.raw.prepare("SELECT status FROM sms_notes WHERE id = 1").get().status, "sent", "series finished");
+
+    await handle(env, u, ph, "remind me every day at 9am to check email", NOW);
+    fail = true;
+    const due = new Date("2026-11-12T14:00:30Z");
+    for (let i = 0; i < 3; i++) await sendDueReminders(env, due);
+    const row = env.DB.raw.prepare("SELECT status, remind_at, detail FROM sms_notes WHERE id = 2").get();
+    assert.equal(row.status, "pending", "still active after 3 failures");
+    assert.equal(row.remind_at, "2026-11-13T14:00:00.000Z", "moved to the next morning");
+    assert.match(row.detail, /twilio 400/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("interpretWithModel passes the model's repeat and until through", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ stop_reason: "end_turn", content: [{ type: "text",
+    text: '{"text":"take my meds","local":"2026-11-12T08:30","repeat":{"days":[0,1,2,3,4,5,6],"times":["08:30","20:30"]},"until":null}' }] }), { status: 200 });
+  try {
+    const m = await interpretWithModel({ ANTHROPIC_API_KEY: "k" }, "remind me every 12 hours from 8:30 tomorrow to take my meds", NOW, TZ);
+    assert.deepEqual(m.repeat, { days: [0, 1, 2, 3, 4, 5, 6], times: ["08:30", "20:30"] });
+    assert.equal(m.until, null);
+    assert.equal(m.at.toISOString(), "2026-11-12T13:30:00.000Z");
   } finally {
     globalThis.fetch = realFetch;
   }

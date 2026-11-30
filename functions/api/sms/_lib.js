@@ -59,6 +59,10 @@ export async function ensureSmsSchema(env) {
   ]);
   // Added after sms_routes first shipped: when the person agreed to texts.
   try { await env.DB.prepare("ALTER TABLE sms_routes ADD COLUMN consent_at TEXT").run(); } catch (e) {}
+  // Added for repeating reminders: the rule (JSON, see "repeating reminders" below)
+  // and an optional end time. Plain reminders leave both NULL.
+  try { await env.DB.prepare("ALTER TABLE sms_notes ADD COLUMN repeat_rule TEXT").run(); } catch (e) {}
+  try { await env.DB.prepare("ALTER TABLE sms_notes ADD COLUMN repeat_until TEXT").run(); } catch (e) {}
   schemaReady.add(env.DB);
 }
 
@@ -317,13 +321,14 @@ export function reminderText(body) {
     .replace(/\b\d{1,2}(:\d{2})? ?(am|pm)\b/gi, "")
     .replace(/\b(on |next )?(sun|mon|tues?|wed(nes)?|thu(rs?)?|fri|sat(ur)?)(day)?\b/gi, "")
     .replace(/\b(on )?\d{1,2}\/\d{1,2}(\/\d{2,4})?\b/g, "")
+    .replace(/\b(every (\d+ |other )?\w+|daily|nightly|weekdays|each day|starting( from| on)?|for (\d+|a|one|two) (days?|weeks?|months?)|until)\b/gi, "")
     .replace(/\s{2,}/g, " ")
-    .replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, "")
+    .replace(/^[\s,.:;-]+|[\s,.:;!?-]+$/g, "")
     .trim();
   return t || String(body || "").trim();
 }
 
-// Optional: let the model read a free-form reminder. Returns {text, at} or null.
+// Optional: let the model read a free-form reminder. Returns {text, at, repeat, until} or null.
 // Bounded to a few seconds so Twilio (15s webhook timeout) always gets an answer.
 export async function interpretWithModel(env, body, now, tz) {
   if (!env || !env.ANTHROPIC_API_KEY) return null;
@@ -333,9 +338,14 @@ export async function interpretWithModel(env, body, now, tz) {
     " (" + ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][p.weekday] + ")";
   const sys =
     "You turn a text message into a reminder. Current local time is " + localNow + " in " + tz + ". " +
-    'Reply with ONLY a JSON object: {"text": "<what to remind about, short, imperative>", "local": "YYYY-MM-DDTHH:MM" or null}. ' +
-    "local is the reminder time in that zone. With a day but no time: morning or no time = 09:00, after lunch = 13:00, " +
-    "afternoon = 14:00, end of day = 17:00, evening = 18:00, tonight = 20:00. If no time or day is given, local is null.";
+    'Reply with ONLY a JSON object: {"text": "<what to remind about, short, imperative>", "local": "YYYY-MM-DDTHH:MM" or null, ' +
+    '"repeat": null or {"every_minutes": N} or {"days": [0-6, Sunday = 0], "times": ["HH:MM", ...]}, "until": "YYYY-MM-DDTHH:MM" or null}. ' +
+    "local is the (first) reminder time in that zone. With a day but no time: morning or no time = 09:00, after lunch = 13:00, " +
+    "afternoon = 14:00, end of day = 17:00, evening = 18:00, tonight = 20:00. If no time or day is given, local is null. " +
+    "repeat is null unless the message asks to repeat. Use days+times for anything tied to a time of day " +
+    '("daily at 10pm" = {"days":[0,1,2,3,4,5,6],"times":["22:00"]}, weekdays = [1,2,3,4,5], ' +
+    '"every 12 hours starting 8:30am" = all days, times ["08:30","20:30"]); use every_minutes only for intervals ' +
+    'like "every 30 minutes" or "every 90 minutes". until is when the repeats stop ("for 2 weeks", "until Friday"), else null.';
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 6000);
   try {
@@ -363,7 +373,11 @@ export async function interpretWithModel(env, body, now, tz) {
     const lm = typeof o.local === "string" && o.local.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
     if (lm) at = zonedToUtc(+lm[1], +lm[2], +lm[3], +lm[4], +lm[5], tz);
     if (at && at <= now) at = null;
-    return { text: String(o.text || "").trim() || reminderText(body), at };
+    let until = null;
+    const um = typeof o.until === "string" && o.until.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+    if (um) until = zonedToUtc(+um[1], +um[2], +um[3], +um[4], +um[5], tz);
+    const repeat = o.repeat && typeof o.repeat === "object" ? o.repeat : null;
+    return { text: String(o.text || "").trim() || reminderText(body), at, repeat, until };
   } catch (e) {
     return null;
   } finally {
@@ -461,7 +475,7 @@ export async function sendDueReminders(env, now = new Date()) {
   await ensureSmsSchema(env);
   const cfg = await twilioConfig(env);
   const due = await env.DB
-    .prepare("SELECT id, phone, remind_text, body, attempts FROM sms_notes WHERE status = 'pending' AND kind = 'reminder' AND remind_at <= ? ORDER BY remind_at LIMIT 25")
+    .prepare("SELECT id, phone, remind_text, body, attempts, remind_at, repeat_rule, repeat_until FROM sms_notes WHERE status = 'pending' AND kind = 'reminder' AND remind_at <= ? ORDER BY remind_at LIMIT 25")
     .bind(now.toISOString())
     .all();
   const results = [];
@@ -471,22 +485,211 @@ export async function sendDueReminders(env, now = new Date()) {
       .bind(row.id)
       .run();
     if (!claim.meta || !claim.meta.changes) continue;
+    // For a repeating reminder: the next time after this one (skipping any that
+    // were missed while nothing ran), or null when the series is over.
+    const nextInSeries = () => {
+      let rule = null;
+      try { rule = row.repeat_rule ? JSON.parse(row.repeat_rule) : null; } catch (e) {}
+      if (!rule) return null;
+      const base = new Date(Math.max(new Date(row.remind_at).getTime(), now.getTime()));
+      const next = nextOccurrence(rule, base, env.SMS_TZ || DEFAULT_TZ);
+      if (!next || (row.repeat_until && next > new Date(row.repeat_until))) return null;
+      return next;
+    };
     try {
       await sendSms(cfg, row.phone, BRAND + "Reminder: " + (row.remind_text || row.body));
-      await env.DB
-        .prepare("UPDATE sms_notes SET status = 'sent', sent_at = ?, attempts = attempts + 1, detail = NULL WHERE id = ?")
-        .bind(new Date().toISOString(), row.id)
-        .run();
-      results.push({ id: row.id, sent: true });
+      const sentAt = new Date().toISOString();
+      const next = nextInSeries();
+      if (next) {
+        await env.DB
+          .prepare("UPDATE sms_notes SET status = 'pending', remind_at = ?, sent_at = ?, attempts = 0, detail = NULL WHERE id = ?")
+          .bind(next.toISOString(), sentAt, row.id)
+          .run();
+      } else {
+        await env.DB
+          .prepare("UPDATE sms_notes SET status = 'sent', sent_at = ?, attempts = attempts + 1, detail = NULL WHERE id = ?")
+          .bind(sentAt, row.id)
+          .run();
+      }
+      results.push({ id: row.id, sent: true, next: next ? next.toISOString() : null });
     } catch (e) {
       const msg = String(e && e.message ? e.message : e).slice(0, 300);
-      const next = (row.attempts || 0) + 1 >= 3 ? "error" : "pending";
-      await env.DB
-        .prepare("UPDATE sms_notes SET status = ?, attempts = attempts + 1, detail = ? WHERE id = ?")
-        .bind(next, msg, row.id)
-        .run();
+      const giveUp = (row.attempts || 0) + 1 >= 3;
+      // A repeating reminder that keeps failing skips to its next time rather
+      // than ending the whole series.
+      const next = giveUp ? nextInSeries() : null;
+      if (next) {
+        await env.DB
+          .prepare("UPDATE sms_notes SET status = 'pending', remind_at = ?, attempts = 0, detail = ? WHERE id = ?")
+          .bind(next.toISOString(), msg, row.id)
+          .run();
+      } else {
+        await env.DB
+          .prepare("UPDATE sms_notes SET status = ?, attempts = attempts + 1, detail = ? WHERE id = ?")
+          .bind(giveUp ? "error" : "pending", msg, row.id)
+          .run();
+      }
       results.push({ id: row.id, sent: false, error: msg });
     }
   }
   return results;
+}
+
+// ---- repeating reminders ------------------------------------------------------------
+// A repeat rule is stored as JSON in sms_notes.repeat_rule, in one of two shapes:
+//   { days: [0..6] (Sun = 0), times: ["HH:MM", …] }   — wall-clock times, DST-safe
+//   { every_minutes: N }                               — a fixed interval (N ≥ 15)
+// "Every 12 hours from 8:30" (any interval that divides a day) is stored as the
+// first shape (08:30 and 20:30 daily) so it stays at 8:30 local through DST.
+// The row keeps its id across the series: each send moves remind_at to the next
+// occurrence, so "cancel 15" stops the whole series.
+
+const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
+const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MIN_INTERVAL = 15;
+
+function pad2(n) { return String(n).padStart(2, "0"); }
+function localHM(date, tz) { const p = zonedParts(date, tz); return pad2(p.h) + ":" + pad2(p.min); }
+
+// Validate and tidy a rule from the model or the rule parser; null if unusable.
+// `anchor` (a Date) turns a day-dividing interval into daily wall-clock times.
+export function normalizeRepeat(raw, anchor, tz) {
+  if (!raw || typeof raw !== "object") return null;
+  const mins = Math.round(Number(raw.every_minutes));
+  if (raw.every_minutes != null) {
+    if (!(mins >= MIN_INTERVAL && mins <= 60 * 24 * 31)) return null;
+    if (mins < 1440 && 1440 % mins === 0 && mins >= 60 && anchor) {
+      const [h, m] = localHM(anchor, tz).split(":").map(Number);
+      const times = [];
+      for (let t = h * 60 + m, k = 0; k < 1440 / mins; k++, t += mins) {
+        const x = t % 1440;
+        times.push(pad2(Math.floor(x / 60)) + ":" + pad2(x % 60));
+      }
+      return { days: ALL_DAYS.slice(), times: times.sort() };
+    }
+    return { every_minutes: mins };
+  }
+  const days = [...new Set((raw.days || []).map(Number))].filter((d) => Number.isInteger(d) && d >= 0 && d <= 6).sort();
+  const times = [...new Set((raw.times || []).map(String))].filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t)).sort();
+  if (!days.length || !times.length || times.length > 24) return null;
+  return { days, times };
+}
+
+// The first occurrence strictly after `after`.
+export function nextOccurrence(rule, after, tz) {
+  if (rule.every_minutes) {
+    const step = rule.every_minutes;
+    if (step % 1440 === 0) {
+      // Whole days: keep the same local time of day.
+      const p = zonedParts(after, tz);
+      for (let k = step / 1440; k < 400; k += step / 1440) {
+        const d = new Date(Date.UTC(p.y, p.m - 1, p.d + k));
+        const cand = zonedToUtc(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), p.h, p.min, tz);
+        if (cand > after) return cand;
+      }
+    }
+    return new Date(after.getTime() + step * 60000);
+  }
+  const p = zonedParts(after, tz);
+  for (let k = 0; k <= 8; k++) {
+    const d = new Date(Date.UTC(p.y, p.m - 1, p.d + k));
+    if (!rule.days.includes(d.getUTCDay())) continue;
+    for (const t of rule.times) {
+      const [h, m] = t.split(":").map(Number);
+      const cand = zonedToUtc(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), h, m, tz);
+      if (cand > after) return cand;
+    }
+  }
+  return null;
+}
+
+// When the series starts: the given start time if it fits the rule, otherwise the
+// first matching time after it (or after now when no start was given).
+export function firstOccurrence(rule, start, now, tz) {
+  if (rule.every_minutes) return start && start > now ? start : new Date(now.getTime() + rule.every_minutes * 60000);
+  return nextOccurrence(rule, new Date((start && start > now ? start : now).getTime() - 1), tz);
+}
+
+function fmtTime(hm) {
+  const [h, m] = hm.split(":").map(Number);
+  return ((h % 12) || 12) + ":" + pad2(m) + " " + (h < 12 ? "AM" : "PM");
+}
+function listJoin(a) { return a.length < 2 ? a.join("") : a.slice(0, -1).join(", ") + " and " + a[a.length - 1]; }
+
+// "every day at 8:30 AM and 8:30 PM", "every weekday at 9:00 AM", "every 30 minutes".
+export function describeRepeat(rule, until, tz) {
+  let s;
+  if (rule.every_minutes) {
+    const n = rule.every_minutes;
+    if (n % 10080 === 0) s = n === 10080 ? "every week" : "every " + n / 10080 + " weeks";
+    else if (n % 1440 === 0) s = n === 1440 ? "every day" : "every " + n / 1440 + " days";
+    else if (n % 60 === 0) s = n === 60 ? "every hour" : "every " + n / 60 + " hours";
+    else s = "every " + n + " minutes";
+  } else {
+    const d = rule.days.join(",");
+    const days = d === "0,1,2,3,4,5,6" ? "every day" : d === "1,2,3,4,5" ? "every weekday" : d === "0,6" ? "every weekend day"
+      : "every " + listJoin(rule.days.map((x) => DAY_NAMES[x]));
+    s = days + " at " + listJoin(rule.times.map(fmtTime));
+  }
+  if (until) {
+    s += " until " + new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short", month: "short", day: "numeric" }).format(new Date(until));
+  }
+  return s;
+}
+
+// Rule-based reading of a repeat, used when no model key is set (and as a
+// backstop). Returns { repeat, untilDays, untilDate } or null.
+//   every 12 hours · every 30 min · every 2 days · every hour · every other day
+//   every day / daily / each day · every weekday / weekdays · every Monday (and Thursday)
+//   every morning (09:00) · every evening (18:00) · every night (20:00)
+//   … for 2 weeks · … for 10 days · … until 12/31
+export function parseRepeat(text, now, tz) {
+  const low = " " + String(text || "").toLowerCase().replace(/\s+/g, " ") + " ";
+  if (!/\b(every|daily|each|weekdays|nightly)\b/.test(low)) return null;
+
+  // Time of day, if any ("at 9am", "at 15:30").
+  let times = [];
+  const re = /\b(?:at |@ ?)?(\d{1,2})(?::(\d{2}))? ?(am|pm|a\.m\.|p\.m\.)(?=[\s.,!?])|\bat (\d{1,2}):(\d{2})\b/g;
+  let mt;
+  while ((mt = re.exec(low))) {
+    let h = parseInt(mt[1] || mt[4], 10), m = parseInt(mt[2] || mt[5] || "0", 10);
+    const ap = mt[3] ? mt[3][0] : "";
+    if (ap === "p" && h < 12) h += 12;
+    if (ap === "a" && h === 12) h = 0;
+    if (h <= 23 && m <= 59) times.push(pad2(h) + ":" + pad2(m));
+  }
+  if (/\bnoon\b/.test(low)) times.push("12:00");
+
+  let repeat = null;
+  const iv = low.match(/\bevery (\d+|other) ?(min(?:ute)?s?|hrs?|hours?|days?|weeks?)\b/) || low.match(/\bevery (hour|day|week)\b(?! ?(?:at|@))/);
+  const named = DAY_NAMES.map((n, i) => (new RegExp("\\b" + n.toLowerCase().slice(0, 3) + "(?:" + n.toLowerCase().slice(3) + ")?s?\\b").test(low) ? i : -1)).filter((i) => i >= 0);
+  if (/\b(every weekday|weekdays|every work ?day)\b/.test(low)) repeat = { days: [1, 2, 3, 4, 5], times };
+  else if (/\bevery (sun|mon|tue|wed|thu|fri|sat)/.test(low) && named.length) repeat = { days: named, times };
+  else if (/\b(every day|daily|each day|every morning|every evening|every night|nightly)\b/.test(low) && !(iv && /\d/.test(iv[1] || ""))) {
+    if (!times.length) times = [/\b(evening)\b/.test(low) ? "18:00" : /\b(night|nightly)\b/.test(low) ? "20:00" : "09:00"];
+    repeat = { days: ALL_DAYS.slice(), times };
+  } else if (iv) {
+    const n = iv[2] ? (iv[1] === "other" ? 2 : parseInt(iv[1], 10)) : 1;
+    const unit = (iv[2] || iv[1])[0];
+    const mins = unit === "m" ? n : unit === "h" ? n * 60 : unit === "d" ? n * 1440 : n * 10080;
+    repeat = { every_minutes: mins };
+  }
+  if (!repeat) return null;
+  if (repeat.days && !repeat.times.length) repeat.times = ["09:00"];
+
+  let untilDays = null, untilDate = null;
+  const fr = low.match(/\bfor (\d+|a|one|two) ?(days?|weeks?|months?)\b/);
+  if (fr) {
+    const n = /^\d+$/.test(fr[1]) ? parseInt(fr[1], 10) : fr[1] === "two" ? 2 : 1;
+    untilDays = fr[2][0] === "d" ? n : fr[2][0] === "w" ? n * 7 : n * 30;
+  }
+  const ud = low.match(/\buntil (\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+  if (ud) {
+    const p = zonedParts(now, tz);
+    let y = ud[3] ? parseInt(ud[3], 10) : p.y;
+    if (y < 100) y += 2000;
+    untilDate = zonedToUtc(y, parseInt(ud[1], 10), parseInt(ud[2], 10), 23, 59, tz);
+    if (!ud[3] && untilDate <= now) untilDate = zonedToUtc(y + 1, parseInt(ud[1], 10), parseInt(ud[2], 10), 23, 59, tz);
+  }
+  return { repeat, untilDays, untilDate };
 }

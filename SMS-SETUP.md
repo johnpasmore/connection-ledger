@@ -9,8 +9,11 @@ that time — browser closed or not.
 | `Howard wants a pilot in Jan` | Saved as a note → "Latimer: Saved note #14. Reply STOP to opt out." |
 | `remind me tomorrow 9am to call Scott` | Reminder → "Latimer: Got it, I'll text you Thu, Nov 12, 9:00 AM: call Scott (#15)…" and at 9:00 ET: "Latimer: Reminder: call Scott" |
 | `remind me in 20 min to send the deck` | Same, 20 minutes from now |
-| `list` | Pending reminders + latest notes |
-| `cancel 15` | Cancels reminder #15 |
+| `remind me every 12 hours starting at 8:30am tomorrow to take my meds` | Repeats at 8:30 AM and 8:30 PM daily, from tomorrow |
+| `remind me every weekday at 9am to check the pipeline` | Monday–Friday at 9:00 AM |
+| `remind me daily at 10pm for 2 weeks to stretch` | Every night for 14 days, then stops |
+| `list` | Pending reminders (repeating ones marked "repeats …") + latest notes |
+| `cancel 15` | Cancels reminder #15 (the whole series, for a repeating one) |
 | `help` | The commands above |
 
 **Carrier registration (A2P 10DLC).** Every outgoing text starts with
