@@ -341,14 +341,14 @@ export function reminderText(body) {
 // Optional: let the model read a free-form reminder. Returns {text, at, repeat, until} or null.
 // Bounded to a few seconds so Twilio (15s webhook timeout) always gets an answer.
 export async function interpretWithModel(env, body, now, tz) {
-  if (!env || !env.ANTHROPIC_API_KEY) return null;
+  if (!env || !(env.ANTHROPIC_API_KEY || env.LATIMER_API_KEY)) return null;
   const p = zonedParts(now, tz);
   const pad = (n) => String(n).padStart(2, "0");
   const localNow = p.y + "-" + pad(p.m) + "-" + pad(p.d) + "T" + pad(p.h) + ":" + pad(p.min) +
     " (" + ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][p.weekday] + ")";
   const sys =
     "You turn a text message into a reminder. Current local time is " + localNow + " in " + tz + ". " +
-    'Reply with ONLY a JSON object: {"text": "<what to remind about, short, imperative>", "local": "YYYY-MM-DDTHH:MM" or null, ' +
+    'Reply with ONLY a JSON object: {"text": "<what to remind about, short, imperative, in the sender\'s own words: keep my/I, e.g. take my meds>", "local": "YYYY-MM-DDTHH:MM" or null, ' +
     '"repeat": null or {"every_minutes": N} or {"days": [0-6, Sunday = 0], "times": ["HH:MM", ...]}, "until": "YYYY-MM-DDTHH:MM" or null}. ' +
     "local is the (first) reminder time in that zone. With a day but no time: morning or no time = 09:00, after lunch = 13:00, " +
     "afternoon = 14:00, end of day = 17:00, evening = 18:00, tonight = 20:00. If no time or day is given, local is null. " +
@@ -356,26 +356,13 @@ export async function interpretWithModel(env, body, now, tz) {
     '("daily at 10pm" = {"days":[0,1,2,3,4,5,6],"times":["22:00"]}, weekdays = [1,2,3,4,5], ' +
     '"every 12 hours starting 8:30am" = all days, times ["08:30","20:30"]); use every_minutes only for intervals ' +
     'like "every 30 minutes" or "every 90 minutes". until is when the repeats stop ("for 2 weeks", "until Friday"), else null.';
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 6000);
   try {
-    const model = env.SMS_MODEL || "claude-haiku-5-5";
-    const req = { model, max_tokens: 512, system: sys, messages: [{ role: "user", content: String(body) }] };
-    // Claude Haiku 5.5 thinks by default, and thinking spends the max_tokens the
-    // answer needs. This is a one-line extraction, so turn it off (allowed on
-    // Haiku 5.5 at its default effort). Other models set via SMS_MODEL keep their
-    // own default, since some reject disabling thinking.
-    if (/^claude-haiku-5/.test(model)) req.thinking = { type: "disabled" };
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      signal: ctrl.signal,
-      headers: { "Content-Type": "application/json", "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
-      body: JSON.stringify(req),
-    });
-    if (!r.ok) return null;
-    const j = await r.json();
-    if (j.stop_reason === "refusal") return null;
-    const raw = ((j.content || []).find((c) => c.type === "text") || {}).text || "";
+    // Latimer first when it's configured; the direct Claude call is the backup.
+    const engine = (env.SMS_ENGINE || "").toLowerCase();
+    let raw = "";
+    if (engine !== "anthropic" && env.LATIMER_API_KEY) raw = await askLatimer(env, sys, String(body));
+    // As a backup, keep the total under Twilio's 15-second webhook limit.
+    if (!raw && engine !== "latimer" && env.ANTHROPIC_API_KEY) raw = await askAnthropic(env, sys, String(body), raw === "" && env.LATIMER_API_KEY && engine !== "anthropic" ? 5000 : 6000);
     const m = raw.match(/\{[\s\S]*\}/);
     if (!m) return null;
     const o = JSON.parse(m[0]);
@@ -390,6 +377,78 @@ export async function interpretWithModel(env, body, now, tz) {
     return { text: String(o.text || "").trim() || reminderText(body), at, repeat, until };
   } catch (e) {
     return null;
+  }
+}
+
+// One-shot text completion through the Latimer API (api.latimer.ai), with the
+// model named in SMS_LATIMER_MODEL (default Claude Haiku 4.5, as listed in the
+// Latimer backend's model registry). Returns the reply text, or "" on any failure.
+async function askLatimer(env, sys, message) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const r = await fetch("https://api.latimer.ai/v2/api/completion", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + env.LATIMER_API_KEY,
+        "Latimer-Version": env.LATIMER_VERSION || "2026-01-02",
+      },
+      body: JSON.stringify({
+        message,
+        model: env.SMS_LATIMER_MODEL || "claude-haiku-4-5-20251001",
+        additionalInstructions: sys,
+      }),
+    });
+    if (!r.ok) return "";
+    return latimerText(await r.json());
+  } catch (e) {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Latimer's reply text, wherever the response puts it (mirrors the recap Worker).
+export function latimerText(j) {
+  if (j == null) return "";
+  if (typeof j === "string") return j.trim();
+  for (const v of [j.output, j.response, j.completion, j.text, j.answer, j.result, j.reply]) {
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  if (typeof j.message === "string" && j.message.trim() && j.message !== j.input) return j.message.trim();
+  if (j.message && typeof j.message.content === "string") return j.message.content.trim();
+  const c = j.choices && j.choices[0];
+  const t = c && ((c.message && c.message.content) || c.text || c.content);
+  if (typeof t === "string" && t.trim()) return t.trim();
+  return j.data ? latimerText(j.data) : "";
+}
+
+// The same request straight to the Claude API (Claude Haiku 5.5 by default).
+async function askAnthropic(env, sys, message, timeoutMs = 6000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const model = env.SMS_MODEL || "claude-haiku-5-5";
+    const req = { model, max_tokens: 512, system: sys, messages: [{ role: "user", content: message }] };
+    // Claude Haiku 5.5 thinks by default, and thinking spends the max_tokens the
+    // answer needs. This is a one-line extraction, so turn it off (allowed on
+    // Haiku 5.5 at its default effort). Other models set via SMS_MODEL keep their
+    // own default, since some reject disabling thinking.
+    if (/^claude-haiku-5/.test(model)) req.thinking = { type: "disabled" };
+    const r = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify(req),
+    });
+    if (!r.ok) return "";
+    const j = await r.json();
+    if (j.stop_reason === "refusal") return "";
+    return ((j.content || []).find((c) => c.type === "text") || {}).text || "";
+  } catch (e) {
+    return "";
   } finally {
     clearTimeout(timer);
   }

@@ -523,3 +523,52 @@ test("per-person numbers: existing rows renumbered once, then stable", async () 
   assert.equal(await handle(env, "barika@latimer.ai", "+2", "cancel 5", NOW), "Latimer: No pending reminder #5.");
   assert.equal(await handle(env, u, ph, "cancel 5", NOW), "Latimer: Cancelled reminder #5.");
 });
+
+test("interpretWithModel: Latimer API (Claude Haiku 4.5) first, Claude API as backup", async () => {
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  let latimerReply = null, latimerStatus = 200;
+  const anthropicReply = { stop_reason: "end_turn", content: [{ type: "text", text: '{"text":"call Marc","local":"2026-11-12T14:00","repeat":null,"until":null}' }] };
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+    if (url.includes("latimer.ai")) return new Response(JSON.stringify(latimerReply), { status: latimerStatus });
+    return new Response(JSON.stringify(anthropicReply), { status: 200 });
+  };
+  try {
+    const both = { LATIMER_API_KEY: "lat", ANTHROPIC_API_KEY: "ant" };
+
+    // Latimer answers (its reply text in `response`, wrapped in a code fence) → used, no Claude call.
+    latimerReply = { response: '```json\n{"text":"take my meds","local":"2026-11-12T08:30","repeat":{"days":[0,1,2,3,4,5,6],"times":["08:30","20:30"]},"until":null}\n```' };
+    let m = await interpretWithModel(both, "remind me every 12 hours from 8:30 tomorrow to take my meds", NOW, TZ);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://api.latimer.ai/v2/api/completion");
+    assert.equal(calls[0].headers.Authorization, "Bearer lat");
+    assert.equal(calls[0].headers["Latimer-Version"], "2026-01-02");
+    assert.equal(calls[0].body.model, "claude-haiku-4-5-20251001");
+    assert.match(calls[0].body.additionalInstructions, /Reply with ONLY a JSON object/);
+    assert.equal(calls[0].body.message, "remind me every 12 hours from 8:30 tomorrow to take my meds");
+    assert.equal(m.text, "take my meds");
+    assert.deepEqual(m.repeat, { days: [0, 1, 2, 3, 4, 5, 6], times: ["08:30", "20:30"] });
+
+    // Latimer fails → falls back to the Claude API.
+    calls.length = 0; latimerStatus = 500;
+    m = await interpretWithModel(both, "remind me tomorrow afternoon to call Marc", NOW, TZ);
+    assert.deepEqual(calls.map((c) => new URL(c.url).host), ["api.latimer.ai", "api.anthropic.com"]);
+    assert.equal(m.at.toISOString(), "2026-11-12T19:00:00.000Z");
+
+    // SMS_ENGINE forces one engine; Latimer-only with no answer → null (rules take over).
+    calls.length = 0;
+    assert.equal(await interpretWithModel({ ...both, SMS_ENGINE: "latimer" }, "remind me friday", NOW, TZ), null);
+    assert.deepEqual(calls.map((c) => new URL(c.url).host), ["api.latimer.ai"]);
+    calls.length = 0; latimerStatus = 200;
+    await interpretWithModel({ ...both, SMS_ENGINE: "anthropic" }, "remind me friday", NOW, TZ);
+    assert.deepEqual(calls.map((c) => new URL(c.url).host), ["api.anthropic.com"]);
+
+    // A different Latimer model can be picked with SMS_LATIMER_MODEL.
+    calls.length = 0;
+    await interpretWithModel({ LATIMER_API_KEY: "lat", SMS_LATIMER_MODEL: "claude-sonnet-4-6" }, "remind me friday", NOW, TZ);
+    assert.equal(calls[0].body.model, "claude-sonnet-4-6");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

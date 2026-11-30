@@ -43,8 +43,15 @@ app's code goes to that app.
 
 Times understood without a model key: *in 20 min / 2 hours / 3 days*, *today*,
 *tonight*, *tomorrow*, a weekday (*friday*), a date (*12/1*), *at 3pm*, *at 15:30*,
-*noon*. With `ANTHROPIC_API_KEY` set, John also reads free-form times
-("next Tuesday after lunch"). Times are Eastern unless `SMS_TZ` says otherwise.
+*noon*. With a model key set on the Pages project, the console also reads free-form
+times ("next Tuesday after lunch") and repeat schedules. Times are Eastern unless
+`SMS_TZ` says otherwise.
+
+| Variable | Effect |
+|---|---|
+| `LATIMER_API_KEY` (Secret) | Use the Latimer API first, with `SMS_LATIMER_MODEL` (default `claude-haiku-4-5-20251001`, Claude Haiku 4.5) |
+| `ANTHROPIC_API_KEY` (Secret) | Claude API directly (Claude Haiku 5.5, or `SMS_MODEL`); the backup when Latimer is also set |
+| `SMS_ENGINE` | Optional: `latimer` or `anthropic` to use only one |
 
 **How it works.** Twilio posts each text to `/api/sms/inbound` (a Pages
 Function), which stores it in D1 (`sms_notes`, auto-created) and replies inline.
