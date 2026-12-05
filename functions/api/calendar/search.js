@@ -18,8 +18,8 @@ export async function onRequestGet(context) {
   const url = new URL(request.url);
   const q = (url.searchParams.get("q") || "").trim();
   if (!q) return json({ ok: false, error: "missing q" }, 400);
-  const back = Math.min(400, Math.max(1, parseInt(url.searchParams.get("back") || "150", 10) || 150));
-  const ahead = Math.min(365, Math.max(0, parseInt(url.searchParams.get("ahead") || "60", 10) || 60));
+  const back = Math.min(730, Math.max(1, parseInt(url.searchParams.get("back") || "150", 10) || 150));
+  const ahead = Math.min(730, Math.max(0, parseInt(url.searchParams.get("ahead") || "60", 10) || 60));
 
   let row;
   try {
