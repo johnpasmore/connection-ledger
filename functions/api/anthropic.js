@@ -18,7 +18,7 @@ export async function onRequest(context) {
   if (!key) return json({ error: "no-server-key" }, 401); // client maps 401 → "add a key"
 
   const payload = {
-    model: (body && body.model) || "claude-sonnet-4-5",
+    model: (body && body.model) || "claude-sonnet-5-5",
     max_tokens: (body && body.max_tokens) || 1000,
     system: (body && body.system) || undefined,
     messages: (body && Array.isArray(body.messages)) ? body.messages : [],
@@ -26,6 +26,11 @@ export async function onRequest(context) {
     // tool_choice "none" so the model must answer.
     tools: (body && Array.isArray(body.tools) && body.tools.length) ? body.tools : undefined,
     tool_choice: (body && body.tool_choice && typeof body.tool_choice === "object") ? body.tool_choice : undefined,
+    // Shaped by the browser's claudeShape(): thinking mode, effort, and server-side
+    // refusal fallbacks for 5-generation models.
+    thinking: (body && body.thinking && typeof body.thinking === "object") ? body.thinking : undefined,
+    output_config: (body && body.output_config && typeof body.output_config === "object") ? body.output_config : undefined,
+    fallbacks: (body && body.fallbacks === "default") ? "default" : undefined,
   };
   Object.keys(payload).forEach((k) => payload[k] === undefined && delete payload[k]);
 
@@ -33,7 +38,10 @@ export async function onRequest(context) {
   try {
     r = await fetch(ANTHROPIC_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
+      headers: Object.assign(
+        { "Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
+        payload.fallbacks ? { "anthropic-beta": "server-side-fallback-2026-07-01" } : {}
+      ),
       body: JSON.stringify(payload),
     });
   } catch (e) {

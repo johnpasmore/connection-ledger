@@ -425,7 +425,7 @@
     </div>
     <div class="keybar" id="lr-keybar">
       <div class="f"><label class="fld">Anthropic API key</label><input id="lr-apikey" type="password" placeholder="sk-ant-…"></div>
-      <div class="f"><label class="fld">Model</label><input id="lr-model" placeholder="claude-sonnet-4-5"></div>
+      <div class="f"><label class="fld">Model</label><input id="lr-model" placeholder="claude-sonnet-5-5"></div>
       <div class="f" style="flex-basis:100%;border-top:1px solid var(--line);padding-top:12px;margin-top:4px"><label class="fld">John engine — which model powers John (briefs + chat)</label>
         <select id="lr-halprovider" style="font-family:var(--sans);font-size:13px;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink)">
           <option value="anthropic">Claude (Anthropic key above)</option>
@@ -658,6 +658,48 @@
 
 <script>
 /* ---------- shared helpers ---------- */
+/* Claude model + request shaping.
+   Claude Sonnet 4.5 was retired on 2026-11-30, so the default is Claude Sonnet 5.5;
+   a retired model saved in this browser is swapped for it once.
+   5-generation models think before answering by default, and thinking spends
+   max_tokens, so claudeShape() adapts each request:
+     'quick' — short extraction / classification: thinking off where the model allows
+               (Sonnet 5.5 takes {type:"between_tools"}; Opus 5.5 / Fable can't turn
+               it off, so they get low effort and extra room instead)
+     'chat' / 'tools' — conversation and email research: medium effort, extra room
+               for thinking, and server-side refusal fallbacks.
+   claudeText() reads every text block (a thinking block may come first). */
+var CLAUDE_DEFAULT='claude-sonnet-5-5';
+var CLAUDE_RETIRED=/^claude-(instant|2|3|sonnet-4-5|sonnet-4-0|sonnet-4-2025|opus-4-0|opus-4-1|opus-4-2025|haiku-3)/;
+var CLAUDE_FALLBACK_BETA='server-side-fallback-2026-07-01';
+function claudeModel(m){m=String(m||'').trim();return (!m||CLAUDE_RETIRED.test(m))?CLAUDE_DEFAULT:m;}
+(function(){try{var m=localStorage.getItem('router:model');if(m&&CLAUDE_RETIRED.test(m))localStorage.setItem('router:model',CLAUDE_DEFAULT);}catch(e){}})();
+function claudeShape(req,mode){
+  req.model=claudeModel(req.model);
+  var m=req.model;
+  if(!/^claude-((sonnet|opus|haiku)-5|fable|mythos)/.test(m))return req; // older models: unchanged
+  if(mode==='quick'){
+    if(/^claude-sonnet-5-5/.test(m))req.thinking={type:'between_tools'};
+    else if(/^claude-(haiku-5|sonnet-5$)/.test(m))req.thinking={type:'disabled'};
+    else{req.output_config={effort:'low'};req.max_tokens=(req.max_tokens||400)+4000;}
+    return req;
+  }
+  req.output_config={effort:'medium'};
+  req.max_tokens=(req.max_tokens||1000)+8000;
+  if(/^claude-(sonnet-5-5|opus-5|fable|mythos)/.test(m))req.fallbacks='default';
+  return req;
+}
+// Headers for a direct browser → Claude API call; adds the beta header that
+// server-side fallbacks need.
+function claudeHeaders(key,req){
+  var h={'Content-Type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'};
+  if(req&&req.fallbacks)h['anthropic-beta']=CLAUDE_FALLBACK_BETA;
+  return h;
+}
+function claudeText(j){
+  if(!j||j.stop_reason==='refusal')return '';
+  return (j.content||[]).filter(function(b){return b.type==='text';}).map(function(b){return b.text;}).join('\n').trim();
+}
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),2500);}
 function esc(s){return (s||'').toString().replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
 function csvCell(v){v=(v==null?'':String(v));return '"'+v.replace(/"/g,'""')+'"';}
@@ -1058,12 +1100,12 @@ document.addEventListener('click',function(e){if(!e.target.closest('.navgroup'))
     save();closeModal();render();toast('Saved');}
   function delContact(){if(!editingId)return;contacts=contacts.filter(c=>c.id!==editingId);save();closeModal();render();toast('Removed');}
   async function salesReengageText(c){
-    let key='',model='';try{key=localStorage.getItem('router:apikey')||'';model=localStorage.getItem('router:model')||'claude-sonnet-4-5';}catch(e){}
+    let key='',model='';try{key=localStorage.getItem('router:apikey')||'';model=claudeModel(localStorage.getItem('router:model'));}catch(e){}
     if(!key)throw new Error('NOKEY');
     const dv=dateOf(c);const ds=dv?daysSince(dv):null;
     const profile=['Name: '+(c.name||'—'),'Title: '+(c.position||'unknown'),'Company/Org: '+(c.company||'—'),'Institution (if higher-ed): '+(c.institution||'—'),'State/Region: '+(c.state||'unknown'),'Channels: '+([hasLI(c)?'LinkedIn':'',hasEm(c)?'email':''].filter(Boolean).join(' + ')||'unknown'),'Ever replied: '+(c.replied?'yes':(c.connected?'connected, no message reply':'no')),'Status: '+(SL[status(c)]||status(c)),'Last interaction: '+(toISODate(dv)||'unknown')+((ds!=null&&!isNaN(ds))?(' ('+ds+' days ago)'):''),'John\u2019s notes: '+(c.notes||'none')].join('\n');
     const prompt='You are advising John Pasmore, CEO of Latimer.AI \u2014 an inclusive AI platform sold to higher-education institutions (universities and colleges). His goal is growing sales. Below is one contact from his outreach list. Decide whether he should re-engage this person now to advance a sale.\n\nContact:\n'+profile+'\n\nRespond in exactly this short format:\nVerdict: <Re-engage now / Maybe later / Skip>\nWhy: <one or two sentences tied to their role, the kind of organization, and how stale the contact is>\nAngle: <if worth it, one specific non-generic opening line he could send; otherwise \u201c\u2014\u201d>\nUnder 90 words total. Be candid \u2014 if this person is not a plausible higher-ed buyer or champion, say Skip.';
-    const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:model||'claude-sonnet-4-5',max_tokens:400,messages:[{role:'user',content:prompt}]})});
+    const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify(claudeShape({model:model,max_tokens:400,messages:[{role:'user',content:prompt}]},'quick'))});
     if(!r.ok){const t=await r.text();throw new Error('API '+r.status+': '+t.slice(0,180));}
     const data=await r.json();return (data.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n').trim();
   }
@@ -1096,11 +1138,11 @@ document.addEventListener('click',function(e){if(!e.target.closest('.navgroup'))
     const inst=document.getElementById('f-inst').value.trim();const comp=document.getElementById('f-company').value.trim();const org=inst||comp;
     const fld=document.getElementById('f-state');
     if(!org){fld.placeholder='add an institution or company first';return;}
-    let key='',model='';try{key=localStorage.getItem('router:apikey')||'';model=localStorage.getItem('router:model')||'claude-sonnet-4-5';}catch(e){}
+    let key='',model='';try{key=localStorage.getItem('router:apikey')||'';model=claudeModel(localStorage.getItem('router:model'));}catch(e){}
     if(!key){fld.value='';fld.placeholder='set API key on Lead Router tab';return;}
     const old=fld.value;fld.value='…';
     try{
-      const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:model||'claude-sonnet-4-5',max_tokens:20,messages:[{role:'user',content:'What U.S. state is this organization primarily located in: "'+org+'"? Reply with ONLY the state name (e.g. "California"), or "Unknown" if you are not reasonably sure.'}]})});
+      const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify(claudeShape({model:model,max_tokens:20,messages:[{role:'user',content:'What U.S. state is this organization primarily located in: "'+org+'"? Reply with ONLY the state name (e.g. "California"), or "Unknown" if you are not reasonably sure.'}]},'quick'))});
       if(!r.ok){fld.value=old;fld.placeholder='guess failed';return;}
       const data=await r.json();const t=(data.content||[]).filter(b=>b.type==='text').map(b=>b.text).join(' ').trim().replace(/[."]/g,'');
       fld.value=(/unknown/i.test(t)||!t)?old:t;
@@ -1253,7 +1295,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   const HALPROV='hal:provider',LKEY='hal:latimerkey',LMODEL='hal:latimermodel';
   const ELON='hal:elevenon',ELKEY='hal:elevenkey',ELVOICE='hal:elevenvoice';
   g('lr-apikey').value=lsGet(AKEY,'');
-  g('lr-model').value=lsGet(MKEY,'claude-sonnet-4-5');
+  g('lr-model').value=claudeModel(lsGet(MKEY,''));
   g('lr-sfaddr').value=lsGet(SFKEY,DEFAULT_SF);
   g('lr-halprovider').value=lsGet(HALPROV,'anthropic');
   g('lr-latimerkey').value=lsGet(LKEY,'');
@@ -1279,7 +1321,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   function refreshConn(){
     const prov=lsGet(HALPROV,'anthropic');
     const anth=!!lsGet(AKEY,'').trim(), lat=!!lsGet(LKEY,'').trim();
-    const engine=prov==='latimer'?('Latimer · '+(lsGet(LMODEL,'gpt-5'))):('Claude · '+(lsGet(MKEY,'claude-sonnet-4-5')));
+    const engine=prov==='latimer'?('Latimer · '+(lsGet(LMODEL,'gpt-5'))):('Claude · '+claudeModel(lsGet(MKEY,'')));
     const ready=prov==='latimer'?lat:anth;
     g('lr-connstatus').textContent=(anth?'Anthropic API connected ✓':'No Anthropic key yet.')+' · John engine: '+engine+(ready?' ✓':' — add its key');
     g('lr-toggle').textContent=(anth||lat)?'Edit API':'Add API';
@@ -1292,7 +1334,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   g('lr-toggle').onclick=()=>{const kb=g('lr-keybar');kb.style.display=(kb.style.display==='none')?'flex':'none';};
   g('lr-savekey').onclick=()=>{
     lsSet(AKEY,g('lr-apikey').value.trim());
-    lsSet(MKEY,g('lr-model').value.trim()||'claude-sonnet-4-5');
+    lsSet(MKEY,claudeModel(g('lr-model').value.trim()));
     lsSet(SFKEY,g('lr-sfaddr').value.trim());
     lsSet(HALPROV,g('lr-halprovider').value);
     lsSet(LKEY,g('lr-latimerkey').value.trim());
@@ -1311,10 +1353,10 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   g('analyze').onclick=async()=>{
     const thread=g('thread').value.trim();if(!thread){toast('Paste an email first');return;}
     const key=g('lr-apikey').value.trim();if(!key){toast('Add your Anthropic API key first');return;}
-    const model=g('lr-model').value.trim()||'claude-sonnet-4-5';
+    const model=claudeModel(g('lr-model').value.trim());
     const btn=g('analyze');btn.disabled=true;setStatus('<span class="spinner"></span>Classifying the lead and pulling out everyone on the thread…');
     try{
-      const res=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"Content-Type":"application/json","x-api-key":key,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},body:JSON.stringify({model,max_tokens:1500,system:SYSTEM,messages:[{role:"user",content:thread}]})});
+      const res=await fetch("https://api.anthropic.com/v1/messages",{method:"POST",headers:{"Content-Type":"application/json","x-api-key":key,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},body:JSON.stringify(claudeShape({model,max_tokens:1500,system:SYSTEM,messages:[{role:"user",content:thread}]},'quick'))});
       const data=await res.json();
       if(data.error){setStatus('API error: '+esc(data.error.message||'check your key and model'));btn.disabled=false;return;}
       let text=(data.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('').trim();
@@ -1541,7 +1583,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   function ls(k,d){try{var v=localStorage.getItem(k);return (v==null||v==='')?d:v;}catch(e){return d;}}
   function provider(){return ls('hal:provider','anthropic');}
   function anthroKey(){return ls('router:apikey','');}
-  function anthroModel(){return ls('router:model','claude-sonnet-4-5');}
+  function anthroModel(){return claudeModel(ls('router:model',''));}
   function latimerKey(){return ls('hal:latimerkey','');}
   function latimerModel(){return ls('hal:latimermodel','gpt-5');}
   // Shared company/sales context injected into every John prompt (chat, briefs,
@@ -1629,17 +1671,21 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
     if(provider()==='latimer')return latimerLLM(system,messages);
     var ak=anthroKey();var ar;
     var amsgs=messages.map(function(m){return {role:(m.role==='assistant'?'assistant':'user'),content:m.content};});
+    // Short calls (entity extraction, labels) are 'quick'; replies and briefs are 'chat'.
+    var req=claudeShape({model:anthroModel(),max_tokens:maxTokens||1000,system:system,messages:amsgs},(maxTokens||1000)<=400?'quick':'chat');
     if(ak){
       // Local key present → call Anthropic directly from the browser (as before).
-      ar=await halFetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':ak,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:anthroModel(),max_tokens:maxTokens||1000,system:system,messages:amsgs})});
+      ar=await halFetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:claudeHeaders(ak,req),body:JSON.stringify(req)});
     }else{
       // No local key → use the same-origin proxy backed by the ANTHROPIC_API_KEY
       // Cloudflare secret, so any signed-in device (e.g. iPhone) works keyless.
-      ar=await halFetch('/api/anthropic',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:anthroModel(),max_tokens:maxTokens||1000,system:system,messages:amsgs})});
+      ar=await halFetch('/api/anthropic',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(req)});
       if(ar.status===401)throw new Error('NOKEY'); // no local key AND no server ANTHROPIC_API_KEY
     }
     if(!ar.ok){var at='';try{at=await ar.text();}catch(e){}throw new Error('Claude '+ar.status+' '+at.replace(/\s+/g,' ').slice(0,180));}
-    var aj=await ar.json();return (aj.content&&aj.content[0]&&aj.content[0].text||'').trim();
+    var aj=await ar.json();
+    if(aj.stop_reason==='refusal')return 'Claude declined to answer that one.';
+    return claudeText(aj);
   };
   // John's email/calendar research runs on Claude (tool use); the Latimer engine
   // keeps the older lookup path.
@@ -1653,11 +1699,11 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   // raw response ({content:[…], stop_reason}) so the caller can run tool calls.
   // messages may hold content-block arrays (tool_use / tool_result); pass them as-is.
   window.halLLMTools=async function(system,messages,tools,maxTokens,toolChoice){
-    var req={model:anthroModel(),max_tokens:maxTokens||1500,system:system,messages:messages,tools:tools};
+    var req=claudeShape({model:anthroModel(),max_tokens:maxTokens||1500,system:system,messages:messages,tools:tools},'tools');
     if(toolChoice)req.tool_choice=toolChoice;
     var ak=anthroKey(),ar;
     if(ak){
-      ar=await halFetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':ak,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify(req)});
+      ar=await halFetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:claudeHeaders(ak,req),body:JSON.stringify(req)});
     }else{
       ar=await halFetch('/api/anthropic',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(req)});
       if(ar.status===401)throw new Error('NOKEY');
@@ -3335,15 +3381,15 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   }
   function smsg(t){if(schEl)schEl.querySelector('#sch-msg').textContent=t||'';}
   async function parseRequest(text){
-    var key='',model='';try{key=localStorage.getItem('router:apikey')||'';model=localStorage.getItem('router:model')||'claude-sonnet-4-5';}catch(e){}
+    var key='',model='';try{key=localStorage.getItem('router:apikey')||'';model=claudeModel(localStorage.getItem('router:model'));}catch(e){}
     if(!key)throw new Error('NOKEY');
     var today=new Date();
     var prompt='Today is '+today.toDateString()+' ('+tz()+'). The user wants to schedule a meeting. Their request: "'+text+'".\n'
       +'Return ONLY JSON, no prose, in this exact shape: {"durationMins":60,"windows":[{"date":"YYYY-MM-DD","start":"HH:MM","end":"HH:MM"}]}.\n'
       +'Rules: resolve weekday names to the NEXT upcoming date from today. afternoon=12:00-17:00, morning=09:00-12:00, evening=17:00-20:00, unspecified=09:00-17:00. Use 24h times. Default durationMins=60 unless a length is stated. List one window object per day mentioned.';
-    var r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:model||'claude-sonnet-4-5',max_tokens:400,messages:[{role:'user',content:prompt}]})});
+    var r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify(claudeShape({model:model,max_tokens:400,messages:[{role:'user',content:prompt}]},'quick'))});
     if(!r.ok)throw new Error('Claude '+r.status);
-    var j=await r.json();var txt=(j.content&&j.content[0]&&j.content[0].text||'').replace(/```json|```/g,'').trim();
+    var j=await r.json();var txt=claudeText(j).replace(/```json|```/g,'').trim();
     return JSON.parse(txt);
   }
   function localISO(d){var p=function(n){return (n<10?'0':'')+n;};return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())+':00';}
