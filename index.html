@@ -1604,9 +1604,11 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
     }
     throw lastErr||new Error('fetch failed');
   }
-  window.halLLM=async function(system,messages,maxTokens){
+  // One Latimer API call (via the same-origin /api/latimer proxy). Used by halLLM
+  // when John's engine is Latimer, and by John's "ask Latimer" research tool.
+  async function latimerLLM(system,messages){
     messages=messages||[];
-    if(provider()==='latimer'){
+    {
       var key=latimerKey(); // may be '' — the /api/latimer proxy falls back to the LATIMER_API_KEY secret
       var last=messages[messages.length-1]||{content:''};
       var addl=[];for(var i=0;i<messages.length-1;i++){var m=messages[i];addl.push({role:(m.role==='assistant'?'assistant':'user'),content:m.content});}
@@ -1621,6 +1623,10 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
       if(!out)throw new Error('Latimer replied but I couldn’t find the text field — raw: '+JSON.stringify(j).slice(0,220));
       return out;
     }
+  }
+  window.halLLM=async function(system,messages,maxTokens){
+    messages=messages||[];
+    if(provider()==='latimer')return latimerLLM(system,messages);
     var ak=anthroKey();var ar;
     var amsgs=messages.map(function(m){return {role:(m.role==='assistant'?'assistant':'user'),content:m.content};});
     if(ak){
@@ -1638,6 +1644,11 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   // John's email/calendar research runs on Claude (tool use); the Latimer engine
   // keeps the older lookup path.
   window.halToolsReady=function(){return provider()!=='latimer';};
+  // Latimer is reachable when a key is saved in this browser or the server has
+  // LATIMER_API_KEY (reported by /api/hal/engine).
+  window.halLatimerReady=function(){return !!latimerKey()||!!((window.__halServerEngine||{}).latimer);};
+  window.halAskLatimer=latimerLLM;
+  window.halLatimerModel=latimerModel;
   // One Claude call WITH tools, on the same key/model path as halLLM. Returns the
   // raw response ({content:[…], stop_reason}) so the caller can run tool calls.
   // messages may hold content-block arrays (tool_use / tool_result); pass them as-is.
@@ -2131,9 +2142,9 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
       if(window.halToolsReady&&window.halToolsReady()){
         // Claude engine: John researches email + calendar himself (search, open, answer).
         lastEmailBlock='';
-        var res=await johnResearch(sys(),msgs,{maxTokens:2000,onStep:function(t){thinkMsg=t+'…';paint();}});
+        var res=await answerWithEngines(q,sys(),msgs,{maxTokens:2000,onStep:function(t){thinkMsg=t+'…';paint();}});
         speak(res.text);
-        hist.push({role:'assistant',content:res.text+researchFooter(res.read)});
+        hist.push({role:'assistant',content:res.text+researchFooter(res.read,res.label)});
       }else{
         var extra='';try{extra=await autoLookupContext(q);}catch(e){} // auto-pull email for an untracked org/person JP mentions
         reply=await window.halLLM(sys()+extra,msgs,2000);
@@ -2165,6 +2176,16 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
     {name:'search_calendar',description:'Search JP’s Google Calendar for events whose title, description, location or attendees match the words. Returns start and end time, location, attendees and description.',
      input_schema:{type:'object',properties:{query:{type:'string'},days_back:{type:'integer',description:'Days back to search, default 150, max 400'},days_ahead:{type:'integer',description:'Days ahead to search, default 120, max 365'}},required:['query']}}
   ];
+  var ASK_LATIMER_TOOL={name:'ask_latimer',description:'Ask Latimer — Latimer.AI’s own model, built for culturally fluent, historically grounded answers. It cannot see JP’s email or calendar, so include every fact it needs in the request. Returns Latimer’s answer.',
+    input_schema:{type:'object',properties:{request:{type:'string',description:'A complete, self-contained request for Latimer, including any names, facts and context from email it needs'}},required:['request']}};
+  function latimerGuide(){
+    return '\n\n[LATIMER] You can consult Latimer with ask_latimer. Use it for exactly two kinds of request: '+
+      '(1) questions about culture, history or community context; '+
+      '(2) drafting emails or outreach where a culturally fluent tone matters. '+
+      'For a draft, first gather the facts you need from email or calendar, then give Latimer a complete brief (who it’s to, the relationship, what happened, what the email should achieve). '+
+      'Relay Latimer’s answer faithfully: keep its wording for drafts, and say which parts came from Latimer if you add facts of your own. '+
+      'Do not use Latimer for JP’s email, calendar or pipeline questions, quick facts, or anything else — answer those yourself.';
+  }
   function researchGuide(voice){
     return '\n\n[EMAIL & CALENDAR TOOLS] You can search JP’s Gmail (whole mailbox, all dates) and his Google Calendar with your tools. '+
       'When a question could be answered from his email or calendar — meetings and their dates, times and places, people, deals, documents, numbers, or topics such as “board compensation” — search before answering. '+
@@ -2184,8 +2205,18 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   async function runResearchTool(name,input,state){
     input=input||{};
     try{
+      if(name==='ask_latimer'){
+        var req=String(input.request||'').trim();if(!req)return 'Empty request.';
+        state.step('Asking Latimer');
+        state.usedLatimer=true;
+        var lsys='You are helping JP, founder of Latimer.AI, with a request passed on by his sales assistant John. '+
+          (window.halCompanyContext?window.halCompanyContext():'')+' Answer the request directly and concisely.';
+        var ans=await window.halAskLatimer(lsys,[{role:'user',content:req}]);
+        return 'Latimer’s answer:\n'+ans;
+      }
       if(name==='search_email'){
         var q=String(input.query||'').trim();if(!q)return 'Empty query.';
+        state.searched=true;
         var n=Math.max(1,Math.min(15,parseInt(input.max_results,10)||10));
         var ex=offLimitsExclusions();
         state.step('Searching email: '+q);
@@ -2205,6 +2236,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
       }
       if(name==='search_calendar'){
         var cq=String(input.query||'').trim();if(!cq)return 'Empty query.';
+        state.searched=true;
         var back=Math.max(1,Math.min(400,parseInt(input.days_back,10)||150)),ahead=Math.max(0,Math.min(365,parseInt(input.days_ahead,10)||120));
         state.step('Checking your calendar: '+cq);
         var c=await getJson('/api/calendar/search?q='+encodeURIComponent(cq)+'&back='+back+'&ahead='+ahead);
@@ -2220,16 +2252,18 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
   async function johnResearch(system,msgs,opts){
     opts=opts||{};
     var maxRounds=opts.voice?4:6;
-    var state={seen:{},read:[],step:opts.onStep||function(){}};
-    var convo=msgs.slice(),sysR=system+researchGuide(!!opts.voice);
+    var state={seen:{},read:[],step:opts.onStep||function(){},usedLatimer:false,searched:false};
+    var latOn=!opts.noLatimer&&!!(window.halLatimerReady&&window.halLatimerReady());
+    var tools=latOn?RESEARCH_TOOLS.concat([ASK_LATIMER_TOOL]):RESEARCH_TOOLS;
+    var convo=msgs.slice(),sysR=system+researchGuide(!!opts.voice)+(latOn?latimerGuide():'');
     for(var round=0;round<=maxRounds;round++){
       var last=round===maxRounds;
-      var resp=await window.halLLMTools(sysR,convo,RESEARCH_TOOLS,opts.maxTokens||2000,last?{type:'none'}:null);
+      var resp=await window.halLLMTools(sysR,convo,tools,opts.maxTokens||2000,last?{type:'none'}:null);
       var blocks=(resp&&resp.content)||[];
       var uses=blocks.filter(function(b){return b.type==='tool_use';});
       if(last||resp.stop_reason!=='tool_use'||!uses.length){
         var text=blocks.filter(function(b){return b.type==='text';}).map(function(b){return b.text;}).join('\n').trim();
-        return {text:text||'I couldn’t put an answer together — try asking again.',read:state.read};
+        return {text:text||'I couldn’t put an answer together — try asking again.',read:state.read,label:engineLabel(state)};
       }
       convo.push({role:'assistant',content:blocks}); // pass every block back unchanged
       var results=await Promise.all(uses.map(function(u){
@@ -2238,17 +2272,45 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
       convo.push({role:'user',content:results}); // all results in ONE message
     }
   }
-  // Code-rendered list of the emails John actually opened, under his answer.
-  function researchFooter(read){
-    if(!read||!read.length)return '';
+  // "— Claude + Latimer · searched email/calendar", shown under each answer.
+  function engineLabel(state){
+    return 'Claude'+(state.usedLatimer?' + Latimer':'')+(state.searched?' · searched email/calendar':'');
+  }
+  // Code-rendered list of the emails John actually opened, under his answer,
+  // followed by which engine(s) wrote it.
+  function researchFooter(read,label){
+    var tag=label?'\n\n*— '+label+'*':'';
+    if(!read||!read.length)return tag;
     var seen={},lines=[];
     read.forEach(function(m){
       if(seen[m.id])return;seen[m.id]=1;
       var who=String(m.from||'').replace(/<[^>]*>/g,'').replace(/"/g,'').trim()||m.from;
       lines.push('- '+m.subject+' — '+who+(m.dateISO?' ('+m.dateISO.slice(0,10)+')':''));
     });
-    return '\n\n**Emails I read:**\n'+lines.slice(0,6).join('\n');
+    return '\n\n**Emails I read:**\n'+lines.slice(0,6).join('\n')+tag;
   }
+  // "Latimer, …" / "ask Latimer …" sends a question straight to Latimer;
+  // "Claude, …" keeps Latimer out. Returns {to:'latimer'|'claude'|'', text}.
+  function engineOverride(q){
+    var t=String(q||'');
+    var m=t.match(/^\s*(?:hey\s+)?(?:ask\s+)?latimer\s*[,:\-–—]\s*([\s\S]+)$/i)||t.match(/^\s*ask\s+latimer\s+([\s\S]+)$/i);
+    if(m)return {to:'latimer',text:m[1].trim()};
+    var c=t.match(/^\s*(?:hey\s+)?claude\s*[,:\-–—]\s*([\s\S]+)$/i);
+    if(c)return {to:'claude',text:c[1].trim()};
+    return {to:'',text:t};
+  }
+  // Answer one turn on the Claude engine, honouring the overrides above.
+  async function answerWithEngines(question,system,msgs,opts){
+    var ov=engineOverride(question);
+    if(ov.to==='latimer'&&window.halLatimerReady&&window.halLatimerReady()){
+      opts.onStep&&opts.onStep('Asking Latimer');
+      var m2=msgs.slice(0,-1).concat([{role:'user',content:ov.text}]);
+      var txt=await window.halAskLatimer(system,m2);
+      return {text:txt,read:[],label:'Latimer · '+((window.halLatimerModel&&window.halLatimerModel())||'')};
+    }
+    return johnResearch(system,msgs,{voice:opts.voice,maxTokens:opts.maxTokens,onStep:opts.onStep,noLatimer:ov.to==='claude'});
+  }
+  window.johnEngineOverride=engineOverride; // for tests
   window.johnResearch=johnResearch; // for tests
 
   /* ---- Ask about ANY org/person in your email (not just tracked accounts) ---- */
@@ -2770,7 +2832,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
     hist.push({role:'user',content:userText});saveHist();paint();
     var reply='';
     try{var extra='';var useTools=!!(window.halToolsReady&&window.halToolsReady());if(!useTools){try{extra=await autoLookupContext(userText);}catch(_){}}
-      var msgs=hist.slice(-20).map(function(t){return {role:t.role,content:t.content};});var voiceHint='\n\n[VOICE MODE] You are in a live spoken conversation. Speak naturally and conversationally, and keep it focused — no preamble. When you give multiple points or next steps, put each on its own short line as a bullet ("- ") or numbered item, phrased so it still sounds natural read aloud, so JP can read the on-screen text and copy it into an email. Aim for a tight, sendable answer, not a long rambling briefing.';if(useTools){lastEmailBlock='';var res=await johnResearch(sys()+voiceHint,msgs,{voice:true,maxTokens:900,onStep:function(t){convoStatus(t+'…');}});reply=res.text;hist.push({role:'assistant',content:reply+researchFooter(res.read)});}else{reply=await window.halLLM(sys()+voiceHint+extra,msgs,900);hist.push({role:'assistant',content:reply+emailFooter()});}}
+      var msgs=hist.slice(-20).map(function(t){return {role:t.role,content:t.content};});var voiceHint='\n\n[VOICE MODE] You are in a live spoken conversation. Speak naturally and conversationally, and keep it focused — no preamble. When you give multiple points or next steps, put each on its own short line as a bullet ("- ") or numbered item, phrased so it still sounds natural read aloud, so JP can read the on-screen text and copy it into an email. Aim for a tight, sendable answer, not a long rambling briefing.';if(useTools){lastEmailBlock='';var res=await answerWithEngines(userText,sys()+voiceHint,msgs,{voice:true,maxTokens:900,onStep:function(t){convoStatus(t+'…');}});reply=res.text;hist.push({role:'assistant',content:reply+researchFooter(res.read,res.label)});}else{reply=await window.halLLM(sys()+voiceHint+extra,msgs,900);hist.push({role:'assistant',content:reply+emailFooter()});}}
     catch(e){reply=String(e&&e.message).indexOf('NOKEY')>=0?('I’m not connected to an engine yet. '+keyMsg()):('Sorry, I hit an error. '+(e&&e.message||''));hist.push({role:'assistant',content:reply});}
     saveHist();paint();
     convoSay(reply);
