@@ -22,6 +22,10 @@ export async function onRequest(context) {
     max_tokens: (body && body.max_tokens) || 1000,
     system: (body && body.system) || undefined,
     messages: (body && Array.isArray(body.messages)) ? body.messages : [],
+    // John's email/calendar research: tool definitions and (on the last round)
+    // tool_choice "none" so the model must answer.
+    tools: (body && Array.isArray(body.tools) && body.tools.length) ? body.tools : undefined,
+    tool_choice: (body && body.tool_choice && typeof body.tool_choice === "object") ? body.tool_choice : undefined,
   };
   Object.keys(payload).forEach((k) => payload[k] === undefined && delete payload[k]);
 

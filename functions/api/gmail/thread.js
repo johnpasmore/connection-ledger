@@ -5,6 +5,10 @@
 // the chat sees, regardless of which Google account is connected in the browser,
 // and without triggering in-browser sign-in popups. Messages are newest-first.
 // Returns { ok, latestId, myEmail, messages:[{id,dateISO,from,to,subject,body,fromMe}] }.
+//
+// GET /api/gmail/thread?id=<message id> — one message in full (quoted history kept,
+// up to ~8000 characters), for John's research tool read_email.
+// Returns { ok, message:{id, threadId, dateISO, from, to, cc, subject, body} }.
 
 import { decryptToken, missingConfig, recapUserEmail } from "../recap/_lib.js";
 
@@ -15,7 +19,9 @@ export async function onRequestGet(context) {
 
   const url = new URL(request.url);
   const gq = (url.searchParams.get("gq") || "").trim();
-  if (!gq) return json({ ok: false, error: "missing gq" }, 400);
+  const oneId = (url.searchParams.get("id") || "").trim();
+  if (!gq && !oneId) return json({ ok: false, error: "missing gq" }, 400);
+  if (oneId && !/^[A-Za-z0-9_-]{6,64}$/.test(oneId)) return json({ ok: false, error: "bad id" }, 400);
   const max = Math.min(12, Math.max(1, parseInt(url.searchParams.get("max") || "6", 10) || 6));
   const full = url.searchParams.get("full") === "1";
 
@@ -32,6 +38,21 @@ export async function onRequestGet(context) {
     const refresh = await decryptToken(env.RECAP_ENC_KEY, row.enc_refresh);
     accessToken = await refreshAccessToken(env, refresh);
   } catch (e) { return json({ ok: false, error: "token refresh failed: " + msg(e) }, 502); }
+
+  if (oneId) {
+    try {
+      const m = await gFetch(accessToken, "https://gmail.googleapis.com/gmail/v1/users/me/messages/" + oneId + "?format=full");
+      const H = {};
+      ((m.payload && m.payload.headers) || []).forEach((h) => { H[(h.name || "").toLowerCase()] = h.value; });
+      const when = H.date ? new Date(H.date) : (m.internalDate ? new Date(+m.internalDate) : null);
+      return json({ ok: true, message: {
+        id: m.id, threadId: m.threadId || "",
+        dateISO: when && !isNaN(when) ? when.toISOString() : "",
+        from: H.from || "", to: H.to || "", cc: H.cc || "", subject: H.subject || "(no subject)",
+        body: extractBody(m.payload, true).slice(0, 8000),
+      } });
+    } catch (e) { return json({ ok: false, error: "gmail message: " + msg(e) }, 502); }
+  }
 
   let list;
   try {
@@ -68,7 +89,7 @@ export async function onRequestGet(context) {
   return json({ ok: true, latestId: (ids[0] && ids[0].id) || "", myEmail, messages });
 }
 
-function extractBody(payload) {
+function extractBody(payload, keepQuoted) {
   function walk(p) {
     if (!p) return "";
     if (p.mimeType === "text/plain" && p.body && p.body.data) return b64d(p.body.data);
@@ -77,7 +98,7 @@ function extractBody(payload) {
     return "";
   }
   let t = walk(payload);
-  const cut = t.search(/\nOn .{6,140}wrote:/); // drop quoted history
+  const cut = keepQuoted ? -1 : t.search(/\nOn .{6,140}wrote:/); // drop quoted history
   if (cut > 0) t = t.slice(0, cut);
   return t.replace(/\r/g, "").replace(/\n{3,}/g, "\n\n").trim();
 }
