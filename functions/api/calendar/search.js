@@ -4,7 +4,9 @@
 // happened (e.g. a campus visit) and stop suggesting them. Best-effort: if the
 // stored Google grant doesn't include Calendar yet, returns 403 and callers simply
 // skip calendar (JP re-grants by reconnecting Google on the Recap tab).
-// Returns { ok, events:[{date, summary, attendees[], past, status}] }.
+// Returns { ok, events:[{date, start, end, allDay, summary, location, description,
+// attendees[], past, status}] } — start/end are the event's own ISO times (with its
+// UTC offset), so "when is the meeting" can be answered to the minute.
 
 import { decryptToken, missingConfig, recapUserEmail } from "../recap/_lib.js";
 
@@ -17,7 +19,7 @@ export async function onRequestGet(context) {
   const q = (url.searchParams.get("q") || "").trim();
   if (!q) return json({ ok: false, error: "missing q" }, 400);
   const back = Math.min(400, Math.max(1, parseInt(url.searchParams.get("back") || "150", 10) || 150));
-  const ahead = Math.min(180, Math.max(0, parseInt(url.searchParams.get("ahead") || "60", 10) || 60));
+  const ahead = Math.min(365, Math.max(0, parseInt(url.searchParams.get("ahead") || "60", 10) || 60));
 
   let row;
   try {
@@ -50,6 +52,11 @@ export async function onRequestGet(context) {
     const d = start ? new Date(start) : null;
     return {
       date: d && !isNaN(d) ? d.toISOString().slice(0, 10) : "",
+      start,
+      end: (ev.end && (ev.end.dateTime || ev.end.date)) || "",
+      allDay: !!(ev.start && ev.start.date && !ev.start.dateTime),
+      location: ev.location || "",
+      description: String(ev.description || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300),
       summary: ev.summary || "(no title)",
       attendees: ((ev.attendees || []).map((a) => a.email).filter(Boolean)).slice(0, 8),
       past: d ? d.getTime() < now : false,

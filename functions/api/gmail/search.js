@@ -9,7 +9,12 @@
 //   - "address": the term appears in from/to/cc (e.g. someone @harvard.edu)
 //   - "subject": the term appears in the subject line
 //   - "body":    the term appears anywhere else in the thread
-// Returns { ok, count, messages:[{date, from, to, cc, subject, snippet, reasons[]}] }
+// Returns { ok, count, messages:[{id, threadId, date, from, to, cc, subject, snippet, reasons[]}] }
+//
+// raw=1: run q as ONE Gmail query exactly as given (Gmail syntax: "phrases",
+// from:, subject:, after:YYYY/MM/DD …), newest first, no relevance filtering.
+// Used by John's research tools, where the model writes the query itself.
+// Returns { ok, count, messages:[{id, threadId, date, from, to, cc, subject, snippet, automated}] }
 // Access-gated same-origin, so only signed-in @latimer.ai users reach it.
 
 import { decryptToken, missingConfig, recapUserEmail } from "../recap/_lib.js";
@@ -40,6 +45,8 @@ export async function onRequestGet(context) {
     const refresh = await decryptToken(env.RECAP_ENC_KEY, row.enc_refresh);
     accessToken = await refreshAccessToken(env, refresh);
   } catch (e) { return json({ ok: false, error: "token refresh failed: " + msg(e) }, 502); }
+
+  if (url.searchParams.get("raw") === "1") return rawSearch(accessToken, q, Math.min(limit, 15));
 
   // Gmail-quote the term for phrase matching in subject/body; use the bare term for
   // the address operators (from:/to:/cc: match names and addresses containing it).
@@ -127,6 +134,7 @@ export async function onRequestGet(context) {
       if (!reasons.length) continue; // none of the term's tokens really appear — skip as noise
       let when = H.date ? new Date(H.date) : (full.internalDate ? new Date(+full.internalDate) : null);
       messages.push({
+        id: full.id || "", threadId: full.threadId || "",
         date: when && !isNaN(when) ? when.toISOString().slice(0, 10) : "",
         from, to, cc, subject, snippet, reasons,
       });
@@ -138,6 +146,36 @@ export async function onRequestGet(context) {
   messages.sort((a, b) => (w(b) - w(a)) || (b.date < a.date ? -1 : b.date > a.date ? 1 : 0));
   const top = messages.slice(0, limit);
   return json({ ok: true, count: top.length, messages: top });
+}
+
+// One Gmail query exactly as written, newest first. Automated senders are kept
+// (a calendar invite or a newsletter can hold the answer) but flagged.
+async function rawSearch(accessToken, q, limit) {
+  let list;
+  try {
+    list = await gFetch(accessToken, "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=" + limit + "&q=" + encodeURIComponent(q));
+  } catch (e) { return json({ ok: false, error: "gmail list: " + msg(e) }, 502); }
+  const ids = ((list && list.messages) || []).map((m) => m.id).slice(0, limit);
+  const metas = await fetchInBatches(ids, 10, (id) => gFetch(
+    accessToken,
+    "https://gmail.googleapis.com/gmail/v1/users/me/messages/" + id +
+      "?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date"
+  ).catch(() => null));
+  const messages = [];
+  for (const m of metas) {
+    if (!m) continue;
+    const H = {};
+    ((m.payload && m.payload.headers) || []).forEach((h) => { H[(h.name || "").toLowerCase()] = h.value; });
+    const when = H.date ? new Date(H.date) : (m.internalDate ? new Date(+m.internalDate) : null);
+    messages.push({
+      id: m.id || "", threadId: m.threadId || "",
+      date: when && !isNaN(when) ? when.toISOString().slice(0, 10) : "",
+      from: H.from || "", to: H.to || "", cc: H.cc || "", subject: H.subject || "(no subject)",
+      snippet: (m.snippet || "").slice(0, 240),
+      automated: isBlastSender(H.from || ""),
+    });
+  }
+  return json({ ok: true, count: messages.length, messages });
 }
 
 // Run fn over items with bounded concurrency (parallel batches), preserving order.
