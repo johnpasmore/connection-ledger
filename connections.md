@@ -23,6 +23,7 @@ Live app: `connection-ledger.pages.dev` · Repo: `johnpasmore/connection-ledger`
 - **Conversations** — inbound-email triage (Lead Router), calendar follow-ups,
   a starred priority list, and a **recap email** generator.
 - **Analytics** — rolling volume + success-rate dashboard.
+- **Microsoft mailbox** — John also searches john@johnpasmore.com (Outlook mail + calendar) once connected (setup: `MS-SETUP.md`).
 - **Notes** — text a note or "remind me tomorrow 9am to …" to the Twilio number;
   notes land here and reminders are texted back (setup: `SMS-SETUP.md`).
 
