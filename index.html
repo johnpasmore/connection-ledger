@@ -365,6 +365,7 @@
     <p class="lede">Everything you connect and upload, in one place — your AI engine &amp; voice keys, Google connection, and LinkedIn imports. All of it stays in your browser.</p>
     <div style="margin:20px 0 6px"><div style="font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);margin-bottom:8px">AI engine &amp; voice · John’s context</div><div id="set-ai"></div></div>
     <div style="margin:26px 0 6px"><div style="font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);margin-bottom:8px">Google — Calendar &amp; Gmail (in-browser)</div><div id="set-google"></div><p class="note" style="margin-top:8px">Read-only calendar + sent mail, straight from your browser to Google. Powers John’s live reads on Accounts and Follow-ups.</p></div>
+    <div style="margin:26px 0 6px"><div style="font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);margin-bottom:8px">Microsoft — Outlook mail &amp; calendar (john@johnpasmore.com)</div><div id="set-ms" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span class="note">Checking…</span></div><p class="note" style="margin-top:8px">Lets John search your Microsoft mailbox and calendar along with the latimer.ai Gmail when he researches a question. Read-only; the sign-in is stored encrypted on the server.</p></div>
     <div style="margin:26px 0 6px"><div style="font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);margin-bottom:8px">LinkedIn imports</div><div id="set-uploads" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center"></div><p class="note" style="margin-top:8px">Import your LinkedIn export CSVs — Connections, Invitations, and Messages. Data stays in your browser.</p></div>
     <div style="margin:26px 0 6px"><div style="font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);margin-bottom:8px">Weekly recap &amp; server-side email</div><p class="note">The Monday-7am recap and John’s server-side Gmail search use a one-time offline Google grant — connect it on <b>Conversations → Recap email</b>.</p></div>
     <div style="margin:26px 0 6px"><div style="font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);margin-bottom:8px">Texting (Twilio) · notes &amp; reminders</div><div id="set-sms"><p class="note">Loading…</p></div></div>
@@ -2227,11 +2228,11 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
      excluded from every search; email bodies are only sent to the model for that
      one answer and never stored. */
   var RESEARCH_TOOLS=[
-    {name:'search_email',description:'Search JP’s Gmail (whole mailbox, all dates), newest first. Use Gmail search syntax: keywords, "exact phrases", from:, to:, subject:, after:YYYY/MM/DD, before:YYYY/MM/DD, has:attachment, OR. Returns each message’s id, date, from, to, subject and a short preview. Previews are partial — open promising messages with read_email.',
+    {name:'search_email',description:'Search JP’s email (whole mailbox, all dates), newest first — his latimer.ai Gmail and, when connected, his johnpasmore.com Outlook mailbox; each result says which mailbox it came from. Write Gmail-style queries; they are translated for Outlook. Use Gmail search syntax: keywords, "exact phrases", from:, to:, subject:, after:YYYY/MM/DD, before:YYYY/MM/DD, has:attachment, OR. Returns each message’s id, date, from, to, subject and a short preview. Previews are partial — open promising messages with read_email.',
      input_schema:{type:'object',properties:{query:{type:'string',description:'Gmail search query'},max_results:{type:'integer',description:'1–15, default 10'}},required:['query']}},
     {name:'read_email',description:'Read one email in full (headers and body, up to about 8000 characters), by the id from search_email.',
      input_schema:{type:'object',properties:{id:{type:'string',description:'Message id from search_email'}},required:['id']}},
-    {name:'search_calendar',description:'Search JP’s Google Calendar for events whose title, description, location or attendees match the words. Returns start and end time, location, attendees and description.',
+    {name:'search_calendar',description:'Search JP’s calendars (Google, and Outlook when connected) for events whose title, description, location or attendees match the words. Returns start and end time, location, attendees and description.',
      input_schema:{type:'object',properties:{query:{type:'string'},days_back:{type:'integer',description:'Days back to search, default 180, max 730'},days_ahead:{type:'integer',description:'Days ahead to search, default 400, max 730 — set it to reach the date you are looking for (e.g. events next year)'}},required:['query']}}
   ];
   var ASK_LATIMER_TOOL={name:'ask_latimer',description:'Ask Latimer — Latimer.AI’s own model, built for culturally fluent, historically grounded answers. It cannot see JP’s email or calendar, so include every fact it needs in the request. Returns Latimer’s answer.',
@@ -2245,7 +2246,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
       'Do not use Latimer for JP’s email, calendar or pipeline questions, quick facts, or anything else — answer those yourself.';
   }
   function researchGuide(voice){
-    return '\n\n[EMAIL & CALENDAR TOOLS] You can search JP’s Gmail (whole mailbox, all dates) and his Google Calendar with your tools. '+
+    return '\n\n[EMAIL & CALENDAR TOOLS] You can search JP’s email and calendars with your tools: his latimer.ai Gmail and Google Calendar, plus his personal johnpasmore.com Outlook mailbox and calendar when connected (each result says which). Board, nonprofit and personal-network email often lives in Outlook. '+
       'When a question could be answered from his email or calendar — meetings and their dates, times and places, people, deals, documents, numbers, or topics such as “board compensation” — search before answering. '+
       'HOW TO SEARCH: Gmail only returns emails that contain EVERY word you search for, and emails often don’t repeat details the question takes for granted (a board email may never name the city or state). So start BROAD and narrow: '+
       '(1) the organization or person alone, in a few forms — its name ("Outward Bound"), short name or acronym ("OBUSA"), and its email domain (from:outwardbound.org OR to:outwardbound.org); '+
@@ -2258,6 +2259,13 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
       'Skip the tools when the question doesn’t need them (drafting, general advice, something already answered in this conversation). '+
       'Today is '+(new Date()).toDateString()+'.'+
       (voice?' This is a spoken conversation, so keep the research quick: at most two searches and two emails before answering.':'');
+  }
+  // True when an email's sender/recipients match an off-limits domain or address.
+  function offLimitHit(m){
+    var ol=((window.halOffLimits&&window.halOffLimits())||[]).filter(function(e){return /@|\./.test(e);}).map(function(e){return e.replace(/^@/,'').toLowerCase();});
+    if(!ol.length)return false;
+    var hay=((m.from||'')+' '+(m.to||'')+' '+(m.cc||'')).toLowerCase();
+    return ol.some(function(e){return hay.indexOf(e)>=0;});
   }
   async function getJson(url){
     var r=await fetch(url,{credentials:'same-origin',headers:{'Accept':'application/json'}});
@@ -2283,22 +2291,34 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
         var ex=offLimitsExclusions();
         state.step('Searching email: '+q);
         state.searches.push('email “'+q+'”');
-        var a=await getJson('/api/gmail/search?raw=1&limit='+n+'&q='+encodeURIComponent(q+(ex?' '+ex:'')));
-        if(!a.j||!a.j.ok)return 'Email search failed: '+((a.j&&a.j.error)||('HTTP '+a.status))+'. If Google is not connected, JP reconnects it on Conversations → Recap email.';
+        var both=await Promise.all([
+          getJson('/api/gmail/search?raw=1&limit='+n+'&q='+encodeURIComponent(q+(ex?' '+ex:''))),
+          state.msOff?Promise.resolve(null):getJson('/api/ms/search?limit='+n+'&q='+encodeURIComponent(q))
+        ]);
+        var a=both[0],ms=both[1],msNote='';
+        if(ms&&ms.j&&ms.j.notConnected)state.msOff=true; // no Microsoft mailbox: stop asking
+        else if(ms&&(!ms.j||!ms.j.ok))msNote='\n(Outlook search failed: '+((ms.j&&ms.j.error)||('HTTP '+ms.status))+')';
+        var gm=(a.j&&a.j.ok)?a.j.messages.map(function(m){m.box='Gmail';return m;}):[];
+        var om=(ms&&ms.j&&ms.j.ok)?ms.j.messages.filter(function(m){return !offLimitHit(m);}).map(function(m){m.box='Outlook';m.id='ms:'+m.id;return m;}):[];
+        if(!(a.j&&a.j.ok)&&!om.length)return 'Email search failed: '+((a.j&&a.j.error)||('HTTP '+a.status))+'. If Google is not connected, JP reconnects it on Conversations → Recap email.'+msNote;
+        a={j:{ok:true,messages:om.concat(gm).sort(function(x,y){return (x.date<y.date)?1:(x.date>y.date)?-1:0;})}};
         if(!a.j.messages.length){
           // Gmail ANDs every word: point the model at a broader retry.
           var words=q.replace(/\b(from|to|subject|after|before|has|in|label):\S+/gi,' ').replace(/["()]/g,' ').split(/\s+/).filter(function(w){return w&&!/^(or|and)$/i.test(w);});
           return 'No emails matched: '+q+(words.length>2?'. Gmail needs every word to appear — try again with fewer words: just the organization or person (or from:their-domain), then add one topic word.':'');
         }
         a.j.messages.forEach(function(m){state.seen[m.id]=m;});
-        return a.j.messages.map(function(m){return 'id '+m.id+' | '+m.date+' | from '+m.from+' | to '+m.to+' | subject: '+m.subject+(m.automated?' | (automated sender)':'')+'\n  preview: '+m.snippet;}).join('\n');
+        return a.j.messages.map(function(m){return 'id '+m.id+' | '+m.box+' | '+m.date+' | from '+m.from+' | to '+m.to+' | subject: '+m.subject+(m.automated?' | (automated sender)':'')+'\n  preview: '+m.snippet;}).join('\n')+msNote;
       }
       if(name==='read_email'){
         var id=String(input.id||'').trim();if(!id)return 'Missing id.';
         state.step('Reading: '+((state.seen[id]&&state.seen[id].subject)||'an email'));
-        var b=await getJson('/api/gmail/thread?id='+encodeURIComponent(id));
+        var isMs=id.indexOf('ms:')===0;
+        var b=isMs?await getJson('/api/ms/message?id='+encodeURIComponent(id.slice(3))):await getJson('/api/gmail/thread?id='+encodeURIComponent(id));
         if(!b.j||!b.j.ok)return 'Could not open that email: '+((b.j&&b.j.error)||('HTTP '+b.status));
-        var m=b.j.message;state.read.push(m);
+        var m=b.j.message;m.id=id;m.box=isMs?'Outlook':'Gmail';
+        if(isMs&&offLimitHit(m))return 'That email is from an off-limits sender; it was not opened.';
+        state.read.push(m);
         return 'From: '+m.from+'\nTo: '+m.to+(m.cc?'\nCc: '+m.cc:'')+'\nDate: '+m.dateISO+'\nSubject: '+m.subject+'\n\n'+m.body;
       }
       if(name==='search_calendar'){
@@ -2307,10 +2327,18 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
         var back=Math.max(1,Math.min(730,parseInt(input.days_back,10)||180)),ahead=Math.max(0,Math.min(730,parseInt(input.days_ahead,10)||400));
         state.step('Checking your calendar: '+cq);
         state.searches.push('calendar “'+cq+'”');
-        var c=await getJson('/api/calendar/search?q='+encodeURIComponent(cq)+'&back='+back+'&ahead='+ahead);
-        if(!c.j||!c.j.ok){var ce=(c.j&&c.j.error)||('HTTP '+c.status);return 'Calendar search failed: '+ce+(/calendar/i.test(ce)?' — JP needs to reconnect Google on Conversations → Recap email and allow Calendar.':'');}
-        if(!c.j.events.length)return 'No calendar events matched: '+cq+' (from '+back+' days back to '+ahead+' days ahead).';
-        return c.j.events.map(function(e){return (e.allDay?e.date+' (all day)':(e.start||e.date)+(e.end?' to '+e.end:''))+' | '+e.summary+(e.location?' | at '+e.location:'')+(e.attendees&&e.attendees.length?' | with '+e.attendees.join(', '):'')+(e.past?' | past':' | upcoming')+(e.description?'\n  '+e.description:'');}).join('\n');
+        var cals=await Promise.all([
+          getJson('/api/calendar/search?q='+encodeURIComponent(cq)+'&back='+back+'&ahead='+ahead),
+          state.msOff?Promise.resolve(null):getJson('/api/ms/calendar?q='+encodeURIComponent(cq)+'&back='+back+'&ahead='+ahead)
+        ]);
+        var c=cals[0],mc=cals[1],evs=[],notes='';
+        if(c.j&&c.j.ok)c.j.events.forEach(function(e){e.box='Google';evs.push(e);});
+        else{var ce=(c.j&&c.j.error)||('HTTP '+c.status);notes+='\n(Google calendar search failed: '+ce+(/calendar/i.test(ce)?' — JP needs to reconnect Google on Conversations → Recap email and allow Calendar.':'')+')';}
+        if(mc&&mc.j&&mc.j.notConnected)state.msOff=true;
+        else if(mc&&mc.j&&mc.j.ok)mc.j.events.forEach(function(e){e.box='Outlook';evs.push(e);});
+        else if(mc)notes+='\n(Outlook calendar search failed: '+((mc.j&&mc.j.error)||('HTTP '+mc.status))+')';
+        if(!evs.length)return 'No calendar events matched: '+cq+' (from '+back+' days back to '+ahead+' days ahead).'+notes;
+        return evs.map(function(e){return '['+e.box+'] '+(e.allDay?e.date+' (all day)':(e.start||e.date)+(e.end?' to '+e.end:''))+' | '+e.summary+(e.location?' | at '+e.location:'')+(e.attendees&&e.attendees.length?' | with '+e.attendees.join(', '):'')+(e.past?' | past':' | upcoming')+(e.description?'\n  '+e.description:'');}).join('\n')+notes;
       }
       return 'Unknown tool: '+name;
     }catch(e){return 'Tool error: '+String(e&&e.message?e.message:e).slice(0,160);}
@@ -2353,7 +2381,7 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
     read.forEach(function(m){
       if(seen[m.id])return;seen[m.id]=1;
       var who=String(m.from||'').replace(/<[^>]*>/g,'').replace(/"/g,'').trim()||m.from;
-      lines.push('- '+m.subject+' — '+who+(m.dateISO?' ('+m.dateISO.slice(0,10)+')':''));
+      lines.push('- '+m.subject+' — '+who+(m.dateISO?' ('+m.dateISO.slice(0,10)+')':'')+(m.box==='Outlook'?' · Outlook':''));
     });
     return '\n\n**Emails I read:**\n'+lines.slice(0,6).join('\n')+tag;
   }
@@ -3837,6 +3865,17 @@ Respond with ONLY a JSON object, no markdown, no backticks, no preamble:
     catch(e){host.innerHTML='<p class="note">Couldn’t load texting settings: '+esc(e.message)+'</p>';}
   }
   load();
+})();
+
+/* =================== SETTINGS — Microsoft mailbox (Outlook) =================== */
+(function(){
+  var host=document.getElementById('set-ms');if(!host)return;
+  function esc(t){return String(t||'').replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+  fetch('/api/ms/status',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(j){
+    if(!j.configured){host.innerHTML='<span class="note">Not set up yet — add <b>MS_CLIENT_ID</b> and <b>MS_CLIENT_SECRET</b> in Cloudflare (see <b>MS-SETUP.md</b>), then come back here to connect.</span>';return;}
+    if(j.connected){host.innerHTML='<span style="font-size:13px">✓ Connected as <b>'+esc(j.email||'your Microsoft account')+'</b></span><a class="btn sm" href="/api/ms/connect">Reconnect</a>';return;}
+    host.innerHTML='<a class="btn sm primary" href="/api/ms/connect">Connect Microsoft</a><span class="note">Sign in as john@johnpasmore.com and approve read access to mail and calendar.</span>';
+  }).catch(function(){host.innerHTML='<span class="note">Couldn’t check the Microsoft connection.</span>';});
 })();
 </script>
 </body>
